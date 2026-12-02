@@ -1,0 +1,9 @@
+acme/api › ci.yml › build & test › #2841
+├─ ✔ lint                8s █░░░░░░░░░░░
+├─ ✔ Build it           11s ██░░░░░░░░░░
+│
+├─ ◐ test (ubuntu)    1m13s ████████████
+├─ ◐ test (macos)       43s ███████░░░░░
+│
+└─ ○ deploy               —  waits for test
+◐ in_progress  3m12s

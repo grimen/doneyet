@@ -8,12 +8,23 @@ mod common;
 fn failed_jobs_show_their_annotations_inline() {
     let frame = TermRenderer::frame_text(&failed_world(), false, 60, now());
     assert!(
-        frame.contains("│  ⚠ src/lib.rs:42 unused variable: `x`"),
+        frame.contains("│  ├─ ⚠ src/lib.rs:42 unused variable: `x`"),
         "{frame}"
     );
     assert!(
-        frame.contains("│  ⚠ process exited with code 1"),
+        frame.contains("│  └─ ⚠ process exited with code 1"),
         "path-less annotation renders message only: {frame}"
+    );
+}
+
+#[test]
+fn an_annotation_without_a_line_shows_its_path() {
+    let mut world = failed_world();
+    world.annotations[0].start_line = None;
+    let frame = TermRenderer::frame_text(&world, false, 60, now());
+    assert!(
+        frame.contains("│  ├─ ⚠ src/lib.rs unused variable: `x`"),
+        "{frame}"
     );
 }
 
@@ -46,7 +57,7 @@ fn ascii_theme_uses_ascii_annotation_glyph() {
         now(),
     );
     assert!(frame.is_ascii(), "ascii theme stays 7-bit: {frame:?}");
-    assert!(frame.contains("|  ! src/lib.rs:42"), "{frame}");
+    assert!(frame.contains("|  |- ! src/lib.rs:42"), "{frame}");
 }
 
 #[test]

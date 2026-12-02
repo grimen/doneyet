@@ -4,7 +4,7 @@ use std::path::Path;
 use std::time::SystemTime;
 
 use doneyet_core::event::DomainEvent;
-use doneyet_core::model::{Outcome, World};
+use doneyet_core::model::{Outcome, RunsPage, World};
 use doneyet_core::ports::{RenderResult, Renderer};
 use serde::{Deserialize, Serialize};
 
@@ -27,6 +27,26 @@ pub struct FinishRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ts: Option<u64>,
     pub outcome: Outcome,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PageRecord {
+    pub v: u8,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ts: Option<u64>,
+    pub page: RunsPage,
+}
+
+pub fn write_page_line<W: Write>(out: &mut W, page: &RunsPage) -> std::io::Result<()> {
+    let record = PageRecord {
+        v: RECORD_VERSION,
+        kind: "page".to_string(),
+        ts: Some(now_epoch_millis()),
+        page: page.clone(),
+    };
+    serde_json::to_writer(&mut *out, &record)?;
+    writeln!(out)
 }
 
 pub struct TeeRenderer<W: Write> {
@@ -60,20 +80,12 @@ fn write_json_line<W: Write, S: Serialize>(sink: &mut Option<BufWriter<W>>, reco
     let Some(out) = sink.as_mut() else {
         return;
     };
-    let line = match serde_json::to_string(record) {
-        Ok(line) => line,
-        Err(error) => {
-            tracing::warn!("recording disabled: serialize failed: {error}");
-            *sink = None;
-            return;
-        }
-    };
-    if out
-        .write_all(line.as_bytes())
-        .and_then(|_| out.write_all(b"\n"))
-        .is_err()
-    {
-        tracing::warn!("recording disabled: sink write failed");
+    let written = serde_json::to_string(record)
+        .map_err(std::io::Error::other)
+        .and_then(|line| out.write_all(line.as_bytes()))
+        .and_then(|()| out.write_all(b"\n"));
+    if let Err(error) = written {
+        tracing::warn!("recording disabled: {error}");
         *sink = None;
     }
 }
