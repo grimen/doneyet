@@ -306,10 +306,10 @@ async fn not_found_maps_message<F: ProviderFactory>(factory: &F) {
         .mount(&server)
         .await;
     let err = provider.get_run(999).await.expect_err("404 must fail");
-    match err {
-        ProviderError::NotFound(message) => assert_eq!(message, "Not Found"),
-        other => panic!("expected NotFound, got {other:?}"),
-    }
+    assert!(
+        matches!(&err, ProviderError::NotFound(message) if message == "Not Found"),
+        "expected NotFound(\"Not Found\"), got {err:?}"
+    );
     server.verify().await;
 }
 
@@ -330,12 +330,10 @@ async fn rate_limited_maps_retry_after<F: ProviderFactory>(factory: &F) {
         .list_runs(&query(1))
         .await
         .expect_err("403 rate limit must fail");
-    match err {
-        ProviderError::RateLimited { retry_after } => {
-            assert_eq!(retry_after, Duration::from_secs(42))
-        }
-        other => panic!("expected RateLimited, got {other:?}"),
-    }
+    assert!(
+        matches!(err, ProviderError::RateLimited { retry_after } if retry_after == Duration::from_secs(42)),
+        "expected RateLimited after 42s, got {err:?}"
+    );
     server.verify().await;
 }
 
