@@ -1,0 +1,16 @@
+[package]
+name = "doneyet-workflow"
+description = "Reads GitHub Actions workflow files into doneyet job graphs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+doneyet-core = { workspace = true }
+thiserror = { workspace = true }
+yaml-rust2 = { workspace = true }
+
+[lints]
+workspace = true
