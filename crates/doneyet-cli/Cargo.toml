@@ -1,6 +1,6 @@
 [package]
 name = "doneyet-cli"
-description = "doneyet — exits when it's done yet"
+description = "doneyet — watch a CI/CD run, exit when it's done"
 repository = "https://github.com/grimen/doneyet"
 version.workspace = true
 edition.workspace = true
@@ -12,21 +12,26 @@ publish.workspace = true
 name = "doneyet"
 path = "src/main.rs"
 
+[[example]]
+name = "demo"
+test = true
+
 [package.metadata.dist]
 dist = true
 
 [dependencies]
 anyhow = { workspace = true }
+async-trait = { workspace = true }
 clap = { workspace = true }
 clap_complete = { workspace = true }
 crossterm = { workspace = true }
+doneyet-act = { workspace = true }
 doneyet-app = { workspace = true }
 doneyet-core = { workspace = true }
 doneyet-github = { workspace = true }
 doneyet-ux = { workspace = true }
 jiff = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 toml = { workspace = true }
@@ -37,5 +42,12 @@ doneyet-contract = { workspace = true }
 hex = { workspace = true }
 hmac = { workspace = true }
 reqwest = { workspace = true }
+serde_json = { workspace = true }
 sha2 = { workspace = true }
 wiremock = { workspace = true }
+
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { workspace = true }
+
+[lints]
+workspace = true

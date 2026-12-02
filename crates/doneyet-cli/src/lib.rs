@@ -4,18 +4,17 @@ mod dash_json;
 mod hooks;
 pub mod keys;
 pub mod notify;
+pub mod provider;
 pub mod repo;
 
+use anyhow::Context;
 use clap::{Args, Parser, Subcommand};
 use doneyet_app::{
     BoardSink, ChannelPushSource, DashConfig, DashEngine, WatchConfig, WatchEngine, WatchOutcome,
     WatchTarget,
 };
-use doneyet_core::model::{Outcome, Phase, RepoRef, RunsPage, RunsQuery, World};
-use doneyet_core::ports::{
-    AnnotationSource, PullRequestSource, PushSource, Renderer, RunSource, RunWriteSource,
-};
-use doneyet_github::{GithubConfig, GithubProvider};
+use doneyet_core::model::{Phase, RunsPage, RunsQuery, World};
+use doneyet_core::ports::{AnnotationSource, GraphSource, PullRequestSource, Renderer, RunSource};
 use doneyet_ux::{TermRenderer, stdout_color};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -25,7 +24,7 @@ use tokio_util::sync::CancellationToken;
 #[command(
     name = "doneyet",
     version,
-    about = "doneyet — exits when it's done yet"
+    about = "doneyet — watch a CI/CD run, exit when it's done"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -38,11 +37,13 @@ pub enum OutFormat {
     Json,
 }
 
+const TARGET_HELP: &str = "Where the runs are: OWNER/NAME, a repository URL, a directory, an `act --json` file, or - for stdin; defaults to the current directory, and the provider is detected from it (see `doneyet providers`)";
+
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Watch the latest matching run live
     Watch {
-        #[arg(help = "OWNER/NAME; defaults to the origin remote of the current directory")]
+        #[arg(value_name = "TARGET", help = TARGET_HELP)]
         repo: Option<String>,
         #[arg(short, long)]
         branch: Option<String>,
@@ -87,8 +88,8 @@ pub enum Command {
         #[arg(
             long,
             num_args = 0..=1,
-            default_missing_value = "20",
-            help = "Tail the last N log lines of in-progress and failed jobs (default 20)"
+            default_missing_value = "1",
+            help = "Show a rolling tail of the last N log lines of in-progress and failed jobs (default 1)"
         )]
         logs: Option<usize>,
         #[arg(
@@ -129,7 +130,7 @@ pub enum Command {
     },
     /// Live table of recent runs until quit
     Dash {
-        #[arg(help = "OWNER/NAME; defaults to the origin remote of the current directory")]
+        #[arg(value_name = "TARGET", help = TARGET_HELP)]
         repo: Option<String>,
         #[arg(long, default_value_t = 20)]
         limit: u32,
@@ -159,7 +160,7 @@ pub enum Command {
     },
     /// List recent runs
     Runs {
-        #[arg(help = "OWNER/NAME; defaults to the origin remote of the current directory")]
+        #[arg(value_name = "TARGET", help = TARGET_HELP)]
         repo: Option<String>,
         #[arg(long, default_value_t = 20)]
         limit: u32,
@@ -175,7 +176,7 @@ pub enum Command {
         run_id: u64,
         #[arg(
             long,
-            help = "OWNER/NAME; defaults to the origin remote of the current directory"
+            value_name = "TARGET", help = TARGET_HELP
         )]
         repo: Option<String>,
         #[arg(
@@ -198,7 +199,7 @@ pub enum Command {
         failed_only: bool,
         #[arg(
             long,
-            help = "OWNER/NAME; defaults to the origin remote of the current directory"
+            value_name = "TARGET", help = TARGET_HELP
         )]
         repo: Option<String>,
         #[command(flatten)]
@@ -209,7 +210,7 @@ pub enum Command {
         run_id: u64,
         #[arg(
             long,
-            help = "OWNER/NAME; defaults to the origin remote of the current directory"
+            value_name = "TARGET", help = TARGET_HELP
         )]
         repo: Option<String>,
         #[command(flatten)]
@@ -228,6 +229,12 @@ pub enum Command {
         #[command(subcommand)]
         command: ConfigCommand,
     },
+    /// List the built-in themes (use one with --theme NAME)
+    Themes,
+    /// List the run providers (detected from the target, or pick one with --provider NAME)
+    Providers,
+    /// List the job layouts (pick one with --layout NAME, cycle them with g)
+    Layouts,
     /// Generate shell completions
     Completions {
         shell: clap_complete::Shell,
@@ -254,6 +261,12 @@ pub enum ConfigCommand {
 pub struct CommonArgs {
     #[arg(
         long,
+        env = "DONEYET_PROVIDER",
+        help = "Where runs come from (see `doneyet providers`); detected from the target when omitted"
+    )]
+    pub provider: Option<String>,
+    #[arg(
+        long,
         help = "GitHub API base URL (defaults to the configured value or api.github.com)"
     )]
     pub api_base: Option<String>,
@@ -265,21 +278,47 @@ pub struct CommonArgs {
     pub width: Option<usize>,
     #[arg(
         long,
-        help = "Render theme: built-in name (default, ascii) or path to a JSON theme file"
+        help = "Render theme: a built-in name (see `doneyet themes`), `random`, or path to a JSON theme file"
     )]
     pub theme: Option<String>,
+    #[arg(
+        long,
+        value_name = "LAYOUT",
+        value_parser = doneyet_ux::layout::parse_layout,
+        help = "How jobs are arranged when their graph is known (see `doneyet layouts`; `g` cycles them while watching)"
+    )]
+    pub layout: Option<&'static dyn doneyet_ux::JobLayout>,
+}
+
+fn resolve_layout(
+    common: &CommonArgs,
+    config: &config::Config,
+) -> anyhow::Result<doneyet_ux::LayoutSwitch> {
+    let layout = match (common.layout, &config.layout) {
+        (Some(layout), _) => layout,
+        (None, Some(name)) => doneyet_ux::layout::parse_layout(name)
+            .map_err(|error| anyhow::anyhow!("config: {error}"))?,
+        (None, None) => return Ok(doneyet_ux::LayoutSwitch::default()),
+    };
+    Ok(doneyet_ux::LayoutSwitch::new(layout))
 }
 
 fn resolve_theme(
     common: &CommonArgs,
     config: &config::Config,
 ) -> anyhow::Result<doneyet_ux::Theme> {
-    doneyet_ux::load_theme(&config.theme_or(common.theme.clone()))
-        .map_err(|error| anyhow::anyhow!("{error}"))
+    let mut spec = config.theme_or(common.theme.clone());
+    if spec == doneyet_ux::theme::RANDOM_THEME {
+        spec = doneyet_ux::theme::pick_random_theme().to_string();
+        eprintln!("doneyet: random theme: {spec}");
+    }
+    doneyet_ux::load_theme(&spec).map_err(|error| anyhow::anyhow!("{error}"))
 }
 
-const KNOWN_SUBCOMMANDS: [&str; 13] = [
+const KNOWN_SUBCOMMANDS: [&str; 16] = [
     "watch",
+    "providers",
+    "layouts",
     "runs",
     "run",
     "rerun",
@@ -287,6 +326,7 @@ const KNOWN_SUBCOMMANDS: [&str; 13] = [
     "dash",
     "config",
     "completions",
+    "themes",
     "help",
     "--help",
     "-h",
@@ -295,21 +335,25 @@ const KNOWN_SUBCOMMANDS: [&str; 13] = [
 ];
 
 pub fn inject_default_subcommand(args: Vec<String>) -> Vec<String> {
-    if let Some(first) = args.get(1) {
-        if !first.starts_with('-')
-            && !KNOWN_SUBCOMMANDS.contains(&first.as_str())
-            && first.contains('/')
-        {
-            let mut out = args;
-            out.insert(1, "watch".to_string());
-            return out;
-        }
+    if let Some(first) = args.get(1)
+        && (first == "-"
+            || (!first.starts_with('-')
+                && !KNOWN_SUBCOMMANDS.contains(&first.as_str())
+                && (first.contains('/') || std::path::Path::new(first).exists())))
+    {
+        let mut out = args;
+        out.insert(1, "watch".to_string());
+        return out;
     }
     args
 }
 
 pub fn main() -> ExitCode {
-    let cli = Cli::parse_from(inject_default_subcommand(std::env::args().collect()));
+    run(std::env::args().collect())
+}
+
+pub fn run(args: Vec<String>) -> ExitCode {
+    let cli = Cli::parse_from(inject_default_subcommand(args));
     let runtime = tokio::runtime::Runtime::new().expect("spawn tokio runtime");
     match runtime.block_on(dispatch(cli)) {
         Ok(code) => ExitCode::from((code as i32).clamp(0, 255) as u8),
@@ -422,19 +466,34 @@ async fn dispatch(cli: Cli) -> anyhow::Result<u32> {
             common,
         } => replay_file(path, realtime, common).await,
         Command::Config { command } => config_command(command),
+        Command::Providers => {
+            for adapter in provider::ALL {
+                println!("{:<8} {}", adapter.name(), adapter.about());
+            }
+            Ok(0)
+        }
+        Command::Layouts => {
+            for name in doneyet_ux::layout::LAYOUT_NAMES {
+                if let Some(layout) = doneyet_ux::layout::layout_by_name(name) {
+                    println!("{name:<8} {}", layout.about());
+                }
+            }
+            Ok(0)
+        }
+        Command::Themes => {
+            for name in doneyet_ux::BUILTIN_THEMES {
+                println!("{name}");
+            }
+            Ok(0)
+        }
         Command::Completions { shell, install } => {
             if install {
                 let dir = completions::install_dir()?;
                 let file = completions::install(shell, &dir)?;
                 println!("doneyet: wrote {}", file.display());
-                println!("{}", completions::enable_instruction(&shell, &file));
+                println!("{}", completions::enable_instruction(shell, &file));
             } else {
-                clap_complete::generate(
-                    shell,
-                    &mut <Cli as clap::CommandFactory>::command(),
-                    "doneyet",
-                    &mut std::io::stdout(),
-                );
+                completions::write_script(shell, &mut std::io::stdout());
             }
             Ok(0)
         }
@@ -448,7 +507,8 @@ fn config_command(command: ConfigCommand) -> anyhow::Result<u32> {
             Ok(0)
         }
         ConfigCommand::Init { force } => {
-            let path = config::write_default(&config::effective_path()?, force)?;
+            let path = config::effective_path()?;
+            config::write_default(&path, force)?;
             println!("doneyet: wrote {}", path.display());
             Ok(0)
         }
@@ -468,7 +528,9 @@ async fn replay_file(path: String, realtime: bool, common: CommonArgs) -> anyhow
         color_enabled(&common),
         terminal_width(&common),
         Box::new(jiff::Timestamp::now),
-    );
+    )
+    .with_layout(resolve_layout(&common, &config)?)
+    .with_size(size_source(common.width));
     let deltas = doneyet_ux::frame_deltas(&events);
     for (index, event) in events.iter().enumerate() {
         if realtime && index > 0 {
@@ -494,35 +556,48 @@ async fn replay_file(path: String, realtime: bool, common: CommonArgs) -> anyhow
     }
 }
 
-fn build_provider(
-    repo: RepoRef,
-    common: &CommonArgs,
-    config: &config::Config,
-) -> anyhow::Result<GithubProvider> {
-    let token = common
-        .token
-        .clone()
-        .or_else(doneyet_github::token::resolve_from_environment);
-    let github = GithubConfig {
-        api_base: config.api_base_or(common.api_base.clone()),
-        token,
-        ..GithubConfig::default()
-    };
-    GithubProvider::new(repo, github).map_err(Into::into)
-}
-
 fn color_enabled(common: &CommonArgs) -> bool {
     !common.no_color && stdout_color()
 }
 
 fn terminal_width(common: &CommonArgs) -> usize {
-    common
-        .width
-        .unwrap_or_else(|| {
-            crossterm::terminal::size()
-                .map(|(cols, _)| cols as usize)
-                .unwrap_or(100)
-        })
+    width_from(common.width, crossterm::terminal::size)
+}
+
+fn size_source(width: Option<usize>) -> doneyet_ux::SizeSource {
+    Box::new(move || {
+        (
+            width_from(width, crossterm::terminal::size),
+            terminal_height(),
+        )
+    })
+}
+
+fn terminal_height() -> Option<usize> {
+    height_from(
+        std::io::IsTerminal::is_terminal(&std::io::stdout()),
+        crossterm::terminal::size,
+    )
+}
+
+fn height_from(
+    terminal: bool,
+    size: impl FnOnce() -> std::io::Result<(u16, u16)>,
+) -> Option<usize> {
+    size()
+        .ok()
+        .filter(|_| terminal)
+        .map(|(_, rows)| rows as usize)
+        .filter(|rows| *rows > 0)
+        .map(|rows| rows - 1)
+}
+
+fn width_from(
+    explicit: Option<usize>,
+    size: impl FnOnce() -> std::io::Result<(u16, u16)>,
+) -> usize {
+    explicit
+        .unwrap_or_else(|| size().map_or(100, |(cols, _)| cols as usize))
         .max(40)
 }
 
@@ -546,49 +621,42 @@ struct WatchOptions {
     format: OutFormat,
 }
 
+fn watch_needs(opts: &WatchOptions) -> Vec<provider::Feature> {
+    use provider::Feature;
+    let mut needs = Vec::new();
+    for (used, feature) in [
+        (opts.branch.is_some(), Feature::BranchFilter),
+        (opts.commit.is_some(), Feature::Commits),
+        (opts.pr.is_some(), Feature::PullRequests),
+        (opts.run_id.is_some(), Feature::RunIds),
+        (opts.webhook.is_some(), Feature::Webhooks),
+    ] {
+        if used {
+            needs.push(feature);
+        }
+    }
+    needs
+}
+
 async fn watch(opts: WatchOptions, common: CommonArgs) -> anyhow::Result<u32> {
     let json = opts.format == OutFormat::Json;
-    if json && (opts.commit.is_some() || opts.pr.is_some()) {
+    let board = opts.commit.is_some() || opts.pr.is_some();
+    if json && board {
         anyhow::bail!(
             "--format json is only available for run watching (--run-id or the latest run)"
         );
     }
-    if opts.timeout.is_some() && (opts.commit.is_some() || opts.pr.is_some()) {
+    if opts.timeout.is_some() && board {
         anyhow::bail!("--timeout is only available for run watching (--run-id or the latest run)");
     }
-    if opts.job.is_some() && (opts.commit.is_some() || opts.pr.is_some()) {
+    if opts.job.is_some() && board {
         anyhow::bail!("--job is only available for run watching (--run-id or the latest run)");
     }
     if json && opts.record.is_some() {
         anyhow::bail!("--format json cannot be combined with --record");
     }
     let file_config = config::Config::load()?;
-    let interval = file_config.interval_or(opts.interval, 3).max(1);
     let notify = file_config.notify_or(opts.notify);
-    let repo = repo::resolve(opts.repo.as_deref())?;
-    let detected_branch = repo::detect_branch();
-    let provider = build_provider(repo.clone(), &common, &file_config)?;
-    let (hint_tx, channel_push) = doneyet_app::ChannelPushSource::channel();
-    let push: Box<dyn doneyet_core::ports::PushSource> = match (opts.webhook, opts.webhook_secret) {
-        (Some(addr), Some(secret)) => {
-            let mut webhook_push =
-                doneyet_github::webhook::WebhookPush::start(&addr, secret).await?;
-            eprintln!(
-                "doneyet: webhook listening on http://{}/",
-                webhook_push.local_addr()
-            );
-            let tx = hint_tx.clone();
-            tokio::spawn(async move {
-                while let Ok(hint) = webhook_push.wait().await {
-                    if tx.send(hint).is_err() {
-                        break;
-                    }
-                }
-            });
-            Box::new(channel_push)
-        }
-        _ => Box::new(channel_push),
-    };
     let shutdown = CancellationToken::new();
     let cancel = shutdown.clone();
     tokio::spawn(async move {
@@ -596,121 +664,220 @@ async fn watch(opts: WatchOptions, common: CommonArgs) -> anyhow::Result<u32> {
             cancel.cancel();
         }
     });
+    let deadline = opts
+        .timeout
+        .map(|secs| tokio::time::Instant::now() + Duration::from_secs(secs));
+    let webhook = opts.webhook.clone().zip(opts.webhook_secret.clone());
+    let Some((target, opened)) = provider::open(
+        opts.repo.as_deref(),
+        &common,
+        &file_config,
+        &watch_needs(&opts),
+        Some(provider::Wait {
+            shutdown: shutdown.clone(),
+            deadline,
+        }),
+        webhook,
+    )
+    .await?
+    else {
+        return Ok(if shutdown.is_cancelled() { 130 } else { 2 });
+    };
+    let repo = opened.repo.clone();
+    let interval = opened
+        .poll
+        .unwrap_or_else(|| Duration::from_secs(file_config.interval_or(opts.interval, 3).max(1)));
+    let (hint_tx, push) = ChannelPushSource::channel();
+    if let Some(source) = opened.push {
+        tokio::spawn(forward_hints(source, hint_tx.clone()));
+    }
+    let theme = if json {
+        None
+    } else {
+        Some(resolve_theme(&common, &file_config)?)
+    };
     let raw_mode = if json {
         None
     } else {
         keys::RawModeGuard::enable()
     };
-    if raw_mode.is_some() {
-        eprintln!("(q quit · r refresh)");
-        keys::spawn(repo.clone(), shutdown.clone(), hint_tx.clone());
-    }
+    let log_toggle =
+        (raw_mode.is_some() && !board).then(|| doneyet_app::LogToggle::new(opts.logs.is_some()));
+    let layout = resolve_layout(&common, &file_config)?;
+    let banner = raw_mode.as_ref().map(|_| {
+        keys::spawn(keys::KeyContext {
+            repo: repo.clone(),
+            cancel: shutdown.clone(),
+            hints: hint_tx.clone(),
+            logs: log_toggle.clone(),
+            layout: (!board).then(|| layout.clone()),
+            color: color_enabled(&common),
+        })
+    });
     let stdout: Box<dyn std::io::Write + Send> = if raw_mode.is_some() {
         Box::new(doneyet_ux::writer::CrLfWriter::new(std::io::stdout()))
     } else {
         Box::new(std::io::stdout())
     };
     let config = WatchConfig {
-        active_interval: Duration::from_secs(interval),
-        idle_interval: Duration::from_secs(20),
+        active_interval: interval,
+        idle_interval: Duration::from_secs(20).max(interval),
         log_tail: opts.logs,
+        log_toggle,
         log_grep: opts.grep,
         job: opts.job.clone(),
-        timeout: opts.timeout.map(Duration::from_secs),
+        timeout: deadline
+            .map(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now())),
     };
+    let source = opened.provider;
     let commit_sha = match (opts.commit.clone(), opts.pr) {
         (Some(sha), _) => Some(sha),
-        (None, Some(number)) => Some(provider.pr_head_sha(number).await?),
+        (None, Some(number)) => Some(source.pr_head_sha(number).await?),
         (None, None) => None,
     };
     let outcome = if let Some(sha) = commit_sha {
         let mut view = BoardView {
-            redraw: doneyet_ux::InlineRedraw::new(stdout),
-            theme: resolve_theme(&common, &file_config)?,
+            redraw: doneyet_ux::InlineRedraw::new(stdout).with_banner(banner),
+            theme: theme.unwrap_or_default(),
             color: color_enabled(&common),
-            width: terminal_width(&common),
+            size: size_source(common.width),
             now: Box::new(jiff::Timestamp::now),
+            tick: 0,
         };
         let query = RunsQuery {
             repo: repo.clone(),
-            branch: opts.branch.clone().or(detected_branch.clone()),
+            branch: opts.branch.clone(),
             head_sha: Some(sha.clone()),
             event: None,
             limit: 20,
         };
         let mut engine =
-            doneyet_app::CommitWatchEngine::new(Box::new(provider), push, config, shutdown);
+            doneyet_app::CommitWatchEngine::new(Box::new(source), Box::new(push), config, shutdown);
         let outcome = engine.run(query, &mut view).await?;
         if let WatchOutcome::Completed(conclusion) = &outcome {
             println!(
-                "\ndoneyet: all runs for {sha} finished: {}",
+                "doneyet: all runs for {sha} finished: {}",
                 doneyet_ux::format::conclusion_word(conclusion)
             );
         }
         outcome
     } else {
-        let target = match opts.run_id {
+        let watch_target = match opened.pinned_run.or(opts.run_id) {
             Some(id) => WatchTarget::Run(id),
             None => WatchTarget::Latest(RunsQuery {
                 repo: repo.clone(),
-                branch: opts.branch.or(detected_branch),
-                head_sha: opts.commit,
+                branch: provider::default_branch(&target, opts.branch),
+                head_sha: None,
                 event: None,
                 limit: 1,
             }),
         };
-        let renderer: Box<dyn doneyet_core::ports::Renderer> = if json {
-            Box::new(doneyet_ux::record::JsonlRenderer::new(stdout))
-        } else {
-            let term = TermRenderer::with_theme(
-                stdout,
-                resolve_theme(&common, &file_config)?,
-                color_enabled(&common),
-                terminal_width(&common),
-                Box::new(jiff::Timestamp::now),
-            );
-            match opts.record {
-                Some(path) => Box::new(doneyet_ux::record::TeeRenderer::new(
-                    Box::new(term),
-                    std::path::Path::new(&path),
-                )?),
-                None => Box::new(term),
-            }
-        };
-        let mut engine =
-            WatchEngine::new(repo, Box::new(provider), renderer, push, config, shutdown);
-        engine.watch(target).await?
+        let renderer = run_renderer(
+            stdout,
+            theme,
+            layout,
+            banner,
+            opts.record.as_deref(),
+            &common,
+        )?;
+        let mut engine = WatchEngine::new(
+            repo,
+            Box::new(source),
+            renderer,
+            Box::new(push),
+            config,
+            shutdown,
+        );
+        engine.watch(watch_target).await?
     };
-    if notify {
-        if let WatchOutcome::Completed(conclusion) = &outcome {
+    drop(raw_mode);
+    Ok(after_watch(
+        &outcome,
+        notify,
+        opts.on_success.as_deref(),
+        opts.on_failure.as_deref(),
+    ))
+}
+
+fn after_watch(
+    outcome: &WatchOutcome,
+    notify: bool,
+    on_success: Option<&str>,
+    on_failure: Option<&str>,
+) -> u32 {
+    if let WatchOutcome::Completed(conclusion) = outcome {
+        if notify {
             notify::send(conclusion);
         }
+        hooks::run(on_success, on_failure, conclusion);
     }
-    drop(raw_mode);
-    if let WatchOutcome::Completed(conclusion) = &outcome {
-        hooks::run(
-            opts.on_success.as_deref(),
-            opts.on_failure.as_deref(),
-            conclusion,
-        );
+    outcome.exit_code() as u32
+}
+
+async fn forward_hints(
+    mut source: Box<dyn doneyet_core::ports::PushSource>,
+    to: tokio::sync::mpsc::UnboundedSender<doneyet_core::ports::RefreshHint>,
+) {
+    while let Ok(hint) = source.wait().await {
+        if to.send(hint).is_err() {
+            break;
+        }
     }
-    Ok(outcome.exit_code() as u32)
+}
+
+fn run_renderer(
+    stdout: Box<dyn std::io::Write + Send>,
+    theme: Option<doneyet_ux::Theme>,
+    layout: doneyet_ux::LayoutSwitch,
+    banner: Option<String>,
+    record: Option<&str>,
+    common: &CommonArgs,
+) -> anyhow::Result<Box<dyn Renderer>> {
+    let Some(theme) = theme else {
+        return Ok(Box::new(doneyet_ux::record::JsonlRenderer::new(stdout)));
+    };
+    let term = TermRenderer::with_theme(
+        stdout,
+        theme,
+        color_enabled(common),
+        terminal_width(common),
+        Box::new(jiff::Timestamp::now),
+    )
+    .with_layout(layout)
+    .with_size(size_source(common.width))
+    .with_banner(banner);
+    Ok(match record {
+        Some(path) => Box::new(doneyet_ux::record::TeeRenderer::new(
+            Box::new(term),
+            std::path::Path::new(path),
+        )?),
+        None => Box::new(term),
+    })
 }
 
 struct BoardView {
     redraw: doneyet_ux::InlineRedraw<Box<dyn std::io::Write + Send>>,
     theme: doneyet_ux::Theme,
     color: bool,
-    width: usize,
+    size: doneyet_ux::SizeSource,
     now: Box<dyn Fn() -> jiff::Timestamp + Send>,
+    tick: usize,
 }
 
 impl BoardSink for BoardView {
     fn render_page(&mut self, page: &RunsPage) -> Result<(), doneyet_core::ports::RenderError> {
-        let text =
-            doneyet_ux::board_frame_with(page, &self.theme, self.color, self.width, (self.now)());
+        let size = (self.size)();
+        let text = doneyet_ux::board_frame_at(
+            page,
+            &self.theme,
+            self.color,
+            size.0,
+            (self.now)(),
+            self.tick,
+        );
+        self.tick = self.tick.wrapping_add(1);
         self.redraw
-            .write_frame(&text)
+            .write_sized(&text, size, self.color)
             .map_err(|error| doneyet_core::ports::RenderError(error.to_string()))
     }
 }
@@ -729,16 +896,26 @@ struct DashOptions {
 async fn dash(opts: DashOptions, common: CommonArgs) -> anyhow::Result<u32> {
     let config = config::Config::load()?;
     let interval = config.interval_or(opts.interval, 5).max(1);
-    let repo = repo::resolve(opts.repo.as_deref())?;
-    let detected_branch = repo::detect_branch();
+    let mut needs = Vec::new();
+    if opts.branch.is_some() {
+        needs.push(provider::Feature::BranchFilter);
+    }
+    if opts.commit.is_some() {
+        needs.push(provider::Feature::Commits);
+    }
+    let (target, opened) = open_now(opts.repo.as_deref(), &common, &config, &needs).await?;
+    let repo = opened.repo.clone();
     let query = RunsQuery {
         repo: repo.clone(),
-        branch: opts.branch.or(detected_branch),
+        branch: match opts.commit {
+            Some(_) => opts.branch,
+            None => provider::default_branch(&target, opts.branch),
+        },
         head_sha: opts.commit,
         event: opts.event,
         limit: opts.limit,
     };
-    let provider = build_provider(repo.clone(), &common, &config)?;
+    let provider = opened.provider;
     let (hint_tx, push) = ChannelPushSource::channel();
     let shutdown = CancellationToken::new();
     let cancel = shutdown.clone();
@@ -747,15 +924,26 @@ async fn dash(opts: DashOptions, common: CommonArgs) -> anyhow::Result<u32> {
             cancel.cancel();
         }
     });
+    let theme = if opts.json {
+        None
+    } else {
+        Some(resolve_theme(&common, &config)?)
+    };
     let raw_mode = if opts.json {
         None
     } else {
         keys::RawModeGuard::enable()
     };
-    if raw_mode.is_some() {
-        eprintln!("(q quit · r refresh)");
-        keys::spawn(repo, shutdown.clone(), hint_tx);
-    }
+    let banner = raw_mode.as_ref().map(|_| {
+        keys::spawn(keys::KeyContext {
+            repo,
+            cancel: shutdown.clone(),
+            hints: hint_tx,
+            logs: None,
+            layout: None,
+            color: color_enabled(&common),
+        })
+    });
     let mut view: Box<dyn BoardSink> = if opts.json {
         Box::new(dash_json::DashJsonSink::new(std::io::stdout()))
     } else {
@@ -765,11 +953,12 @@ async fn dash(opts: DashOptions, common: CommonArgs) -> anyhow::Result<u32> {
             Box::new(std::io::stdout())
         };
         Box::new(BoardView {
-            redraw: doneyet_ux::InlineRedraw::new(stdout),
-            theme: resolve_theme(&common, &config)?,
+            redraw: doneyet_ux::InlineRedraw::new(stdout).with_banner(banner),
+            theme: theme.unwrap_or_default(),
             color: color_enabled(&common),
-            width: terminal_width(&common),
+            size: size_source(common.width),
             now: Box::new(jiff::Timestamp::now),
+            tick: 0,
         })
     };
     let mut engine = DashEngine::new(
@@ -794,12 +983,16 @@ async fn list_runs(
     common: CommonArgs,
 ) -> anyhow::Result<u32> {
     let config = config::Config::load()?;
-    let repo = repo::resolve(repo_arg.as_deref())?;
-    let detected_branch = repo::detect_branch();
-    let provider = build_provider(repo.clone(), &common, &config)?;
+    let needs: &[provider::Feature] = if branch.is_some() {
+        &[provider::Feature::BranchFilter]
+    } else {
+        &[]
+    };
+    let (target, opened) = open_now(repo_arg.as_deref(), &common, &config, needs).await?;
+    let provider = opened.provider;
     let query = RunsQuery {
-        repo,
-        branch: branch.or(detected_branch),
+        repo: opened.repo,
+        branch: provider::default_branch(&target, branch),
         head_sha: None,
         event,
         limit,
@@ -825,10 +1018,18 @@ async fn inspect_run(
     common: CommonArgs,
 ) -> anyhow::Result<u32> {
     let config = config::Config::load()?;
-    let repo = repo::resolve(repo_arg.as_deref())?;
-    let provider = build_provider(repo.clone(), &common, &config)?;
+    let (_, opened) = open_now(repo_arg.as_deref(), &common, &config, &[]).await?;
+    let repo = opened.repo;
+    let provider = opened.provider;
     let run = provider.get_run(run_id).await?;
     let jobs = provider.list_jobs(run_id).await?;
+    let graph = match provider.job_graph(&run).await {
+        Ok(graph) => graph,
+        Err(error) => {
+            eprintln!("doneyet: job graph unavailable ({error}); showing jobs without it");
+            None
+        }
+    };
     let failed_ids: Vec<u64> = jobs
         .iter()
         .filter(|job| job.phase.is_failed())
@@ -847,28 +1048,28 @@ async fn inspect_run(
         annotations,
         stats: None,
         job_logs: Vec::new(),
+        graph,
     };
     let color = color_enabled(&common);
     let width = terminal_width(&common);
+    let theme = resolve_theme(&common, &config)?;
+    let layout = resolve_layout(&common, &config)?;
     println!(
         "{}",
-        TermRenderer::frame_text(&world, color, width, jiff::Timestamp::now())
+        TermRenderer::frame_text_layout(
+            &world,
+            &theme,
+            color,
+            width,
+            jiff::Timestamp::now(),
+            0,
+            layout.get()
+        )
     );
     if let Some(tail) = logs_failed {
         print_failed_logs(&provider, &world.jobs, tail).await;
     }
     if let Phase::Done(conclusion) = &world.run.phase {
-        println!();
-        println!(
-            "{}",
-            TermRenderer::finish_text(
-                &Outcome {
-                    run: world.run.ref_of(),
-                    conclusion: conclusion.clone()
-                },
-                color
-            )
-        );
         return Ok(conclusion.exit_code() as u32);
     }
     Ok(0)
@@ -881,9 +1082,14 @@ async fn rerun_run(
     common: CommonArgs,
 ) -> anyhow::Result<u32> {
     let config = config::Config::load()?;
-    let repo = repo::resolve(repo_arg.as_deref())?;
-    let provider = build_provider(repo, &common, &config)?;
-    provider.rerun(run_id, failed_only).await?;
+    let writer = open_writer(
+        repo_arg.as_deref(),
+        &common,
+        &config,
+        provider::Feature::Rerun,
+    )
+    .await?;
+    writer.rerun(run_id, failed_only).await?;
     println!("doneyet: rerun queued for run {run_id}");
     Ok(0)
 }
@@ -894,15 +1100,41 @@ async fn cancel_run(
     common: CommonArgs,
 ) -> anyhow::Result<u32> {
     let config = config::Config::load()?;
-    let repo = repo::resolve(repo_arg.as_deref())?;
-    let provider = build_provider(repo, &common, &config)?;
-    provider.cancel(run_id).await?;
+    let writer = open_writer(
+        repo_arg.as_deref(),
+        &common,
+        &config,
+        provider::Feature::Cancel,
+    )
+    .await?;
+    writer.cancel(run_id).await?;
     println!("doneyet: cancel requested for run {run_id}");
     Ok(0)
 }
 
+async fn open_now(
+    repo_arg: Option<&str>,
+    common: &CommonArgs,
+    config: &config::Config,
+    needs: &[provider::Feature],
+) -> anyhow::Result<(provider::Target, provider::Opened)> {
+    provider::open(repo_arg, common, config, needs, None, None)
+        .await?
+        .context("no run found")
+}
+
+async fn open_writer(
+    repo_arg: Option<&str>,
+    common: &CommonArgs,
+    config: &config::Config,
+    feature: provider::Feature,
+) -> anyhow::Result<std::sync::Arc<dyn doneyet_core::ports::RunWriteSource>> {
+    let (_, opened) = open_now(repo_arg, common, config, &[feature]).await?;
+    opened.writer.context("this provider can't change runs")
+}
+
 async fn print_failed_logs(
-    provider: &doneyet_github::GithubProvider,
+    provider: &provider::Shared,
     jobs: &[doneyet_core::model::Job],
     tail: usize,
 ) {
@@ -921,5 +1153,93 @@ async fn print_failed_logs(
             }
             Err(error) => println!("  (logs unavailable: {error})"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use doneyet_core::model::RepoRef;
+
+    #[test]
+    fn the_size_is_read_afresh_and_the_width_flag_wins() {
+        let size = size_source(Some(120));
+        assert_eq!(size().0, 120);
+        assert_eq!(size(), size(), "read on every call");
+    }
+
+    #[test]
+    fn the_height_is_the_terminal_rows_less_the_cursor_line_on_a_terminal_only() {
+        let unknown = || Err(std::io::Error::other("not a terminal"));
+        assert_eq!(height_from(true, || Ok((80, 24))), Some(23));
+        assert_eq!(height_from(false, || Ok((80, 24))), None, "piped output");
+        assert_eq!(height_from(true, unknown), None);
+        assert_eq!(
+            height_from(true, || Ok((0, 0))),
+            None,
+            "a pty without a size"
+        );
+    }
+
+    #[test]
+    fn the_width_comes_from_the_flag_then_the_terminal_then_a_default() {
+        let unknown = || Err(std::io::Error::other("not a terminal"));
+        let eighty = || Ok((80, 24));
+        assert_eq!(width_from(Some(120), eighty), 120);
+        assert_eq!(width_from(None, eighty), 80);
+        assert_eq!(width_from(None, unknown), 100);
+        assert_eq!(width_from(Some(10), unknown), 40, "never narrower than 40");
+        assert_eq!(width_from(None, || Ok((20, 24))), 40);
+    }
+    use doneyet_core::ports::{ProviderError, PushSource, RefreshHint};
+
+    struct Scripted(Vec<Result<RefreshHint, ProviderError>>);
+
+    #[async_trait::async_trait]
+    impl PushSource for Scripted {
+        async fn wait(&mut self) -> Result<RefreshHint, ProviderError> {
+            if self.0.is_empty() {
+                std::future::pending().await
+            } else {
+                self.0.remove(0)
+            }
+        }
+    }
+
+    fn hint(run_id: u64) -> RefreshHint {
+        RefreshHint {
+            repo: RepoRef {
+                owner: "acme".to_string(),
+                name: "api".to_string(),
+            },
+            run_id: Some(run_id),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dead_push_source_stops_forwarding_without_closing_the_channel() {
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let source = Scripted(vec![
+            Ok(hint(1)),
+            Err(ProviderError::Other("webhook server stopped".to_string())),
+            Ok(hint(2)),
+        ]);
+        forward_hints(Box::new(source), sender.clone()).await;
+        assert_eq!(receiver.try_recv().expect("forwarded").run_id, Some(1));
+        assert!(receiver.try_recv().is_err());
+        assert!(sender.send(hint(3)).is_ok(), "polling hints still flow");
+    }
+
+    #[tokio::test]
+    async fn forwarding_stops_once_nobody_listens() {
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        drop(receiver);
+        let source = Scripted(vec![Ok(hint(1))]);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            forward_hints(Box::new(source), sender),
+        )
+        .await
+        .expect("returns instead of waiting for more hints");
     }
 }

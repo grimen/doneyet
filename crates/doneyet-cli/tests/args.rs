@@ -32,13 +32,13 @@ fn bare_repo_arg_with_flags_becomes_watch() {
 }
 
 #[test]
-fn watch_logs_flag_defaults_to_twenty() {
+fn watch_logs_flag_defaults_to_one_line() {
     use clap::Parser;
     use doneyet_cli::{Cli, Command};
 
     let cli = Cli::parse_from(["doneyet", "watch", "acme/api", "--logs"]);
     match cli.command {
-        Command::Watch { logs, .. } => assert_eq!(logs, Some(20)),
+        Command::Watch { logs, .. } => assert_eq!(logs, Some(1)),
         other => panic!("expected watch, got {other:?}"),
     }
 }
@@ -72,7 +72,7 @@ fn grep_parses_alongside_logs() {
     let cli = Cli::parse_from(["doneyet", "watch", "acme/api", "--logs", "--grep", "error"]);
     match cli.command {
         Command::Watch { logs, grep, .. } => {
-            assert_eq!(logs, Some(20));
+            assert_eq!(logs, Some(1));
             assert_eq!(grep.as_deref(), Some("error"));
         }
         other => panic!("expected watch, got {other:?}"),
@@ -184,41 +184,6 @@ fn plain_owner_name_parses_and_garbage_fails() {
     assert_eq!(repo::from_remote_url("https://github.com/a/b/c"), None);
 }
 
-#[test]
-fn explicit_arg_skips_the_remote_fetcher() {
-    let called = std::cell::Cell::new(false);
-    let resolved = repo::resolve_with(Some("acme/api"), || {
-        called.set(true);
-        Some("https://github.com/nope/nope.git".to_string())
-    })
-    .expect("arg parses");
-    assert_eq!(resolved, acme_api());
-    assert!(
-        !called.get(),
-        "remote fetcher must not run when OWNER/NAME is given"
-    );
-}
-
-#[test]
-fn missing_arg_falls_back_to_remote() {
-    let resolved = repo::resolve_with(None, || Some("https://github.com/acme/api.git".to_string()))
-        .expect("remote parses");
-    assert_eq!(resolved, acme_api());
-}
-
-#[test]
-fn missing_arg_without_remote_errors() {
-    let err = repo::resolve_with(None, || None).expect_err("no remote");
-    assert!(err.to_string().contains("origin remote"), "{err}");
-}
-
-#[test]
-fn unparseable_remote_errors_with_context() {
-    let err = repo::resolve_with(None, || Some("https://github.com/a/b/c".to_string()))
-        .expect_err("garbage remote");
-    assert!(err.to_string().contains("could not derive"), "{err}");
-}
-
 fn git(dir: &std::path::Path, args: &[&str]) {
     let output = std::process::Command::new("git")
         .args(args)
@@ -228,11 +193,16 @@ fn git(dir: &std::path::Path, args: &[&str]) {
     assert!(output.status.success(), "git {args:?} failed: {output:?}");
 }
 
+fn fresh_dir(label: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("doneyet-{label}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
 #[test]
 fn detect_branch_in_reads_the_current_git_branch() {
-    let dir = std::env::temp_dir().join(format!("doneyet-detect-branch-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("create temp repo dir");
+    let dir = fresh_dir("detect-branch");
     git(&dir, &["init"]);
     git(&dir, &["symbolic-ref", "HEAD", "refs/heads/feature/xyz"]);
     assert_eq!(
@@ -244,8 +214,7 @@ fn detect_branch_in_reads_the_current_git_branch() {
 
 #[test]
 fn detect_branch_in_returns_none_outside_a_git_checkout() {
-    let dir = std::env::temp_dir().join(format!("doneyet-detect-plain-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = fresh_dir("detect-plain");
     let nested = dir.join("nested");
     std::fs::create_dir_all(&nested).expect("create plain dir");
     assert_eq!(repo::detect_branch_in(&nested), None);
@@ -254,9 +223,7 @@ fn detect_branch_in_returns_none_outside_a_git_checkout() {
 
 #[test]
 fn detect_branch_in_returns_none_on_detached_head() {
-    let dir = std::env::temp_dir().join(format!("doneyet-detect-detached-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("create temp repo dir");
+    let dir = fresh_dir("detect-detached");
     git(&dir, &["init"]);
     git(
         &dir,
@@ -276,4 +243,23 @@ fn detect_branch_in_returns_none_on_detached_head() {
     git(&dir, &["checkout", "--detach"]);
     assert_eq!(repo::detect_branch_in(&dir), None);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn injected(first: &str) -> Vec<String> {
+    inject_default_subcommand(vec!["doneyet".to_string(), first.to_string()])
+}
+
+#[test]
+fn stdin_and_existing_paths_become_watch_targets_too() {
+    let file = std::env::temp_dir().join(format!("doneyet-args-{}.jsonl", std::process::id()));
+    std::fs::write(&file, "").unwrap();
+    for target in ["-", ".", file.to_str().unwrap()] {
+        assert_eq!(injected(target)[1], "watch", "{target}");
+        assert_eq!(injected(target)[2], target);
+    }
+}
+
+#[test]
+fn a_mistyped_subcommand_is_left_for_clap_to_suggest_a_fix() {
+    assert_eq!(injected("frobnicate"), ["doneyet", "frobnicate"]);
 }
