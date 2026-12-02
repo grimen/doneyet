@@ -1,10 +1,14 @@
-use crate::model::{Conclusion, Phase, WorkflowRun};
+use std::collections::BTreeMap;
+
+use crate::model::{Conclusion, Job, Phase, WorkflowRun};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkflowStats {
     median_duration_secs: Option<i64>,
     samples: usize,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    last_job_secs: BTreeMap<String, i64>,
 }
 
 impl WorkflowStats {
@@ -23,7 +27,28 @@ impl WorkflowStats {
         Self {
             median_duration_secs,
             samples,
+            last_job_secs: BTreeMap::new(),
         }
+    }
+
+    pub fn with_last_jobs(mut self, jobs: &[Job]) -> Self {
+        self.last_job_secs = jobs
+            .iter()
+            .filter(|job| job.phase == Phase::Done(Conclusion::Success))
+            .filter_map(|job| {
+                let secs = (job.completed_at? - job.started_at?).as_secs();
+                (secs >= 0).then(|| (job.name.clone(), secs))
+            })
+            .collect();
+        self
+    }
+
+    pub fn last_job_secs(&self, name: &str) -> Option<i64> {
+        self.last_job_secs.get(name).copied()
+    }
+
+    pub fn has_job_history(&self) -> bool {
+        !self.last_job_secs.is_empty()
     }
 
     pub fn median_duration_secs(&self) -> Option<i64> {
@@ -53,5 +78,5 @@ fn duration_secs(run: &WorkflowRun) -> Option<i64> {
         return None;
     }
     let start = run.run_started_at.unwrap_or(run.created_at);
-    Some((run.updated_at - start).get_seconds().max(0))
+    Some((run.updated_at - start).as_secs().max(0))
 }

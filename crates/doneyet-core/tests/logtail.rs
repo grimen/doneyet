@@ -11,16 +11,19 @@ fn chunk(bytes: &str, next_offset: u64) -> LogChunk {
 #[test]
 fn holds_a_partial_line_until_newline() {
     let mut cursor = LogCursor::default();
-    append_log(&mut cursor, &chunk("hel", 3), 20);
+    append_log(&mut cursor, &chunk("pa", 2), 20);
     assert!(cursor.lines.is_empty());
-    assert_eq!(display_lines(&cursor, 20), vec!["hel".to_string()]);
+    assert_eq!(display_lines(&cursor, 20), vec!["pa".to_string()]);
 
-    append_log(&mut cursor, &chunk("lo\nwor", 10), 20);
-    assert_eq!(cursor.lines, vec!["hello".to_string()]);
+    append_log(&mut cursor, &chunk("ssed\nwor", 10), 20);
+    assert_eq!(cursor.lines, vec!["passed".to_string()]);
     assert_eq!(cursor.pending, "wor");
 
     append_log(&mut cursor, &chunk("ld\n", 13), 20);
-    assert_eq!(cursor.lines, vec!["hello".to_string(), "world".to_string()]);
+    assert_eq!(
+        cursor.lines,
+        vec!["passed".to_string(), "world".to_string()]
+    );
     assert!(cursor.pending.is_empty());
 }
 
@@ -80,4 +83,21 @@ fn grep_without_matches_yields_no_lines() {
     append_log_matching(&mut cursor, &chunk("all quiet\n", 10), 20, "error");
     assert!(cursor.lines.is_empty());
     assert!(display_lines(&cursor, 20).is_empty());
+}
+
+#[test]
+fn crlf_line_endings_are_stripped() {
+    let mut cursor = LogCursor::default();
+    append_log(&mut cursor, &chunk("one\r\ntwo\r\n", 10), 20);
+    assert_eq!(cursor.lines, vec!["one".to_string(), "two".to_string()]);
+}
+
+#[test]
+fn display_keeps_the_newest_lines_including_the_partial_one() {
+    let mut cursor = LogCursor::default();
+    append_log(&mut cursor, &chunk("one\ntwo\nend", 11), 20);
+    assert_eq!(
+        display_lines(&cursor, 2),
+        vec!["two".to_string(), "end".to_string()]
+    );
 }

@@ -97,3 +97,51 @@ fn stats_roundtrip_through_serde() {
     let back: WorkflowStats = serde_json::from_str(&json).unwrap();
     assert_eq!(back, stats);
 }
+
+fn past_job(name: &str, phase: Phase, secs: Option<i64>) -> doneyet_core::model::Job {
+    let started = "2026-09-21T10:00:00Z".parse::<jiff::Timestamp>().unwrap();
+    doneyet_core::model::Job {
+        id: 1,
+        run_id: 2840,
+        name: name.to_string(),
+        phase,
+        started_at: Some(started),
+        completed_at: secs.map(|secs| {
+            started
+                .checked_add(jiff::Span::new().seconds(secs))
+                .unwrap()
+        }),
+        runner_name: None,
+        labels: Vec::new(),
+        steps: Vec::new(),
+    }
+}
+
+#[test]
+fn last_job_durations_come_from_jobs_that_succeeded() {
+    let stats = WorkflowStats::from_runs(&[]).with_last_jobs(&[
+        past_job("build", Phase::Done(Conclusion::Success), Some(121)),
+        past_job("test", Phase::Done(Conclusion::Failure), Some(62)),
+        past_job("deploy", Phase::InProgress, None),
+    ]);
+    assert_eq!(stats.last_job_secs("build"), Some(121));
+    assert_eq!(
+        stats.last_job_secs("test"),
+        None,
+        "a failed job is no yardstick"
+    );
+    assert_eq!(stats.last_job_secs("deploy"), None);
+    assert_eq!(stats.last_job_secs("lint"), None);
+    assert!(stats.has_job_history());
+    assert!(!WorkflowStats::from_runs(&[]).has_job_history());
+}
+
+#[test]
+fn stats_recorded_before_job_history_still_load() {
+    let old: WorkflowStats =
+        serde_json::from_str(r#"{"median_duration_secs":179,"samples":2}"#).expect("old stats");
+    assert_eq!(old.median_duration_secs(), Some(179));
+    assert_eq!(old.last_job_secs("build"), None);
+    let plain = serde_json::to_string(&WorkflowStats::from_runs(&[])).expect("json");
+    assert!(!plain.contains("last_job"), "no history, no field: {plain}");
+}

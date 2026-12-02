@@ -85,6 +85,7 @@ fn world(run_phase: Phase, jobs: Vec<Job>) -> World {
         annotations: Vec::new(),
         stats: None,
         job_logs: Vec::new(),
+        graph: None,
     }
 }
 
@@ -378,4 +379,40 @@ fn direct_done_to_in_progress_after_rerun_starts_job() {
             job: job_ref(1, "test")
         }]
     );
+}
+
+#[test]
+fn moves_between_waiting_states_are_silent() {
+    let prev = world(
+        Phase::Queued,
+        vec![job(
+            1,
+            "deploy",
+            Phase::Queued,
+            vec![
+                step(1, "Approve", Phase::InProgress),
+                step(2, "Ship", Phase::Queued),
+            ],
+        )],
+    );
+    let next = world(
+        Phase::Waiting,
+        vec![job(
+            1,
+            "deploy",
+            Phase::Waiting,
+            vec![
+                step(1, "Approve", Phase::Waiting),
+                step(2, "Ship", Phase::Queued),
+            ],
+        )],
+    );
+    assert_eq!(diff_worlds(Some(&prev), &next), Vec::<DomainEvent>::new());
+}
+
+#[test]
+fn a_run_starting_after_its_queue_is_silent() {
+    let prev = world(Phase::Queued, vec![]);
+    let next = world(Phase::InProgress, vec![]);
+    assert_eq!(diff_worlds(Some(&prev), &next), Vec::<DomainEvent>::new());
 }
