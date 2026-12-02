@@ -1,0 +1,10 @@
+include = [
+    "*.toml",
+    "crates/*/*.toml",
+    "crates/providers/*/*.toml",
+    ".cargo/*.toml",
+]
+exclude = ["target/**"]
+
+[formatting]
+indent_string = "    "

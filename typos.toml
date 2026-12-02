@@ -5,6 +5,6 @@ GHES = "GHES"
 
 [files]
 extend-exclude = [
-  "crates/doneyet-ux/tests/snapshots/*",
-  "crates/doneyet-contract/fixtures/*",
+    "crates/doneyet-ux/tests/snapshots/*",
+    "crates/doneyet-contract/fixtures/*",
 ]

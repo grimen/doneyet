@@ -1,0 +1,28 @@
+pre-commit:
+  parallel: true
+  jobs:
+    - name: rustfmt
+      glob: "*.rs"
+      run: cargo fmt --all --check
+    - name: taplo
+      glob: "*.toml"
+      run: taplo fmt --check {staged_files}
+    - name: nixpkgs-fmt
+      glob: "*.nix"
+      run: nixpkgs-fmt --check {staged_files}
+    - name: typos
+      run: typos --force-exclude {staged_files}
+    - name: whitespace and conflict markers
+      run: git diff --cached --check
+    - name: secrets
+      run: gitleaks git --pre-commit --staged --redact --no-banner
+
+commit-msg:
+  jobs:
+    - name: conventional commit
+      run: cog verify --file {1}
+
+pre-push:
+  jobs:
+    - name: gate
+      run: just check
