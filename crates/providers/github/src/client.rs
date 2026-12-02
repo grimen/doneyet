@@ -1,9 +1,12 @@
+use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use doneyet_core::graph::JobGraph;
 use doneyet_core::model::{Annotation, Job, RepoRef, RunsPage, RunsQuery, WorkflowRun};
 use doneyet_core::ports::{
-    AnnotationSource, LogSource, ProviderError, PullRequestSource, RunSource, RunWriteSource,
+    AnnotationSource, GraphSource, LogSource, ProviderError, PullRequestSource, RunSource,
+    RunWriteSource,
 };
 use reqwest::header::{ACCEPT, AUTHORIZATION, ETAG, HeaderMap, HeaderValue, IF_NONE_MATCH};
 use reqwest::{Client, StatusCode, Url};
@@ -15,6 +18,7 @@ use crate::status::{error_message, is_rate_limited, map_forbidden, retry_after_h
 
 pub const DEFAULT_API_BASE: &str = "https://api.github.com";
 const MAX_PAGES: usize = 20;
+const RAW_CONTENT: &str = "application/vnd.github.raw+json";
 
 #[derive(Debug, Clone)]
 pub struct GithubConfig {
@@ -39,6 +43,7 @@ pub struct GithubProvider {
     http: Client,
     retry: RetryPolicy,
     etags: Mutex<EtagCache>,
+    workflow_paths: Mutex<HashMap<u64, Option<String>>>,
 }
 
 struct Fetched {
@@ -68,18 +73,19 @@ impl GithubProvider {
             .timeout(Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::limited(10))
             .build()
-            .map_err(|e| ProviderError::Transport(e.to_string()))?;
+            .expect("a fixed rustls and header setup always builds");
         Ok(Self {
             base: config.api_base.trim_end_matches('/').to_string(),
             repo,
             http,
             retry: config.retry,
             etags: Mutex::new(EtagCache::default()),
+            workflow_paths: Mutex::new(HashMap::new()),
         })
     }
 
-    fn runs_url(&self) -> Result<Url, ProviderError> {
-        Url::parse(&format!("{}/repos/{}/actions/runs", self.base, self.repo))
+    fn repo_url(&self, path: &str) -> Result<Url, ProviderError> {
+        Url::parse(&format!("{}/repos/{}/{path}", self.base, self.repo))
             .map_err(|e| ProviderError::Parse(e.to_string()))
     }
 
@@ -92,6 +98,10 @@ impl GithubProvider {
     }
 
     async fn fetch(&self, url: &str) -> Result<Fetched, ProviderError> {
+        self.fetch_as(url, None).await
+    }
+
+    async fn fetch_as(&self, url: &str, accept: Option<&str>) -> Result<Fetched, ProviderError> {
         let cached = self
             .etags
             .lock()
@@ -101,8 +111,11 @@ impl GithubProvider {
         let mut attempt = 0u32;
         loop {
             let mut request = self.http.get(url);
-            if let Some((etag, _)) = &cached {
-                request = request.header(IF_NONE_MATCH, etag.as_str());
+            if let Some(accept) = accept {
+                request = request.header(ACCEPT, accept);
+            }
+            if let Some(entry) = &cached {
+                request = request.header(IF_NONE_MATCH, entry.etag.as_str());
             }
             let response = match request.send().await {
                 Ok(response) => response,
@@ -138,20 +151,25 @@ impl GithubProvider {
                     }
                 };
                 if let Some(etag) = etag {
-                    self.etags
-                        .lock()
-                        .expect("etag cache poisoned")
-                        .store(url, etag, body.clone());
+                    self.etags.lock().expect("etag cache poisoned").store(
+                        url,
+                        etag,
+                        body.clone(),
+                        link.clone(),
+                    );
                 }
                 return Ok(Fetched { body, link });
             }
             match status {
                 StatusCode::NOT_MODIFIED => {
                     tracing::debug!(url, "github returned 304, reusing cached body");
-                    let body = cached.map(|(_, body)| body).ok_or_else(|| {
+                    let entry = cached.ok_or_else(|| {
                         ProviderError::Parse(format!("{url}: 304 without a cached body"))
                     })?;
-                    return Ok(Fetched { body, link: None });
+                    return Ok(Fetched {
+                        body: entry.body,
+                        link: entry.link,
+                    });
                 }
                 StatusCode::UNAUTHORIZED => return Err(ProviderError::Auth),
                 StatusCode::NOT_FOUND => {
@@ -169,7 +187,7 @@ impl GithubProvider {
                     }
                     let message = error_message(response).await;
                     return Err(map_forbidden(
-                        is_rate_limited(remaining),
+                        is_rate_limited(remaining, retry_after),
                         retry_after,
                         reset,
                         now_secs(),
@@ -240,7 +258,7 @@ impl GithubProvider {
                     }
                     let message = error_message(response).await;
                     return Err(map_forbidden(
-                        is_rate_limited(remaining),
+                        is_rate_limited(remaining, retry_after),
                         retry_after,
                         reset,
                         now_secs(),
@@ -300,7 +318,7 @@ impl GithubProvider {
                     }
                     let message = error_message(response).await;
                     return Err(map_forbidden(
-                        is_rate_limited(remaining),
+                        is_rate_limited(remaining, retry_after),
                         retry_after,
                         reset,
                         now_secs(),
@@ -325,6 +343,31 @@ impl GithubProvider {
         }
     }
 
+    fn remember(&self, raw: RawRun) -> WorkflowRun {
+        self.workflow_paths
+            .lock()
+            .expect("workflow paths poisoned")
+            .insert(raw.id, raw.path.clone());
+        raw.into_model()
+    }
+
+    async fn workflow_path(&self, run_id: u64) -> Result<Option<String>, ProviderError> {
+        let known = self
+            .workflow_paths
+            .lock()
+            .expect("workflow paths poisoned")
+            .get(&run_id)
+            .cloned();
+        if let Some(known) = known {
+            return Ok(known);
+        }
+        let url = format!("{}/repos/{}/actions/runs/{run_id}", self.base, self.repo);
+        let raw: RawRun = self.get_json(&url).await?;
+        let path = raw.path.clone();
+        self.remember(raw);
+        Ok(path)
+    }
+
     fn retry_delay(&self, attempt: &mut u32) -> Option<Duration> {
         if !self.retry.should_retry(*attempt) {
             return None;
@@ -338,7 +381,7 @@ impl GithubProvider {
 impl RunSource for GithubProvider {
     async fn list_runs(&self, query: &RunsQuery) -> Result<RunsPage, ProviderError> {
         let per_page = query.limit.clamp(1, 100);
-        let mut url = self.runs_url()?;
+        let mut url = self.repo_url("actions/runs")?;
         {
             let mut pairs = url.query_pairs_mut();
             pairs.append_pair("per_page", &per_page.to_string());
@@ -363,7 +406,7 @@ impl RunSource for GithubProvider {
             if total_count == 0 {
                 total_count = page.total_count;
             }
-            runs.extend(page.workflow_runs.into_iter().map(RawRun::into_model));
+            runs.extend(page.workflow_runs.into_iter().map(|raw| self.remember(raw)));
             if runs.len() >= query.limit as usize {
                 break;
             }
@@ -375,7 +418,7 @@ impl RunSource for GithubProvider {
 
     async fn get_run(&self, run_id: u64) -> Result<WorkflowRun, ProviderError> {
         let url = format!("{}/repos/{}/actions/runs/{run_id}", self.base, self.repo);
-        Ok(self.get_json::<RawRun>(&url).await?.into_model())
+        Ok(self.remember(self.get_json::<RawRun>(&url).await?))
     }
 
     async fn list_jobs(&self, run_id: u64) -> Result<Vec<Job>, ProviderError> {
@@ -394,6 +437,32 @@ impl RunSource for GithubProvider {
             next = link_next(fetched.link.as_deref());
         }
         Ok(jobs)
+    }
+}
+
+#[async_trait::async_trait]
+impl GraphSource for GithubProvider {
+    async fn job_graph(&self, run: &WorkflowRun) -> Result<Option<JobGraph>, ProviderError> {
+        let Some(file) = self
+            .workflow_path(run.id)
+            .await?
+            .filter(|file| file.starts_with(".github/"))
+        else {
+            return Ok(None);
+        };
+        let mut url = self.repo_url("contents")?;
+        url.set_path(&format!("{}/{file}", url.path()));
+        if !run.head_sha.is_empty() {
+            url.query_pairs_mut().append_pair("ref", &run.head_sha);
+        }
+        let fetched = match self.fetch_as(url.as_str(), Some(RAW_CONTENT)).await {
+            Ok(fetched) => fetched,
+            Err(ProviderError::NotFound(_)) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        doneyet_workflow::parse(&fetched.body)
+            .map(Some)
+            .map_err(|e| ProviderError::Parse(format!("{file}: {e}")))
     }
 }
 
@@ -444,6 +513,10 @@ impl AnnotationSource for GithubProvider {
 
 #[async_trait::async_trait]
 impl LogSource for GithubProvider {
+    fn logs_while_running(&self) -> bool {
+        false
+    }
+
     async fn job_logs(&self, job_id: u64) -> Result<Vec<u8>, ProviderError> {
         let url = format!(
             "{}/repos/{}/actions/jobs/{job_id}/logs",

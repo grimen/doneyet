@@ -125,3 +125,45 @@ async fn webhook_path_also_accepted() {
         .expect("post webhook");
     assert_eq!(response.status(), 200);
 }
+
+#[test]
+fn wait_reports_an_error_once_the_server_is_gone() {
+    let serving = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("serving runtime");
+    let mut push = serving
+        .block_on(WebhookPush::start("127.0.0.1:0", SECRET.to_string()))
+        .expect("start webhook server");
+    drop(serving);
+    let waiting = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("waiting runtime");
+    let result = waiting.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), push.wait())
+            .await
+            .expect("a dead server must not leave wait hanging")
+    });
+    let error = result.expect_err("no server, no hints");
+    assert!(
+        error.to_string().contains("webhook server stopped"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn an_address_in_use_is_a_transport_error_naming_it() {
+    let taken = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = taken.local_addr().expect("addr").to_string();
+    let error = match WebhookPush::start(&addr, SECRET.to_string()).await {
+        Ok(_) => panic!("{addr} is taken"),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(&error, doneyet_core::ports::ProviderError::Transport(message) if message.contains(&addr)),
+        "{error}"
+    );
+}

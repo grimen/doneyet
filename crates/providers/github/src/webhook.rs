@@ -25,13 +25,13 @@ pub struct WebhookPush {
 
 impl WebhookPush {
     pub async fn start(addr: &str, secret: String) -> Result<Self, ProviderError> {
-        let listener = tokio::net::TcpListener::bind(addr)
-            .await
-            .map_err(|e| ProviderError::Transport(format!("bind {addr}: {e}")))?;
-        let local_addr = listener
-            .local_addr()
-            .map_err(|e| ProviderError::Transport(e.to_string()))?
-            .to_string();
+        let (listener, local_addr) = async {
+            let listener = tokio::net::TcpListener::bind(addr).await?;
+            let local_addr = listener.local_addr()?.to_string();
+            Ok::<_, std::io::Error>((listener, local_addr))
+        }
+        .await
+        .map_err(|e| ProviderError::Transport(format!("bind {addr}: {e}")))?;
         let (tx, rx) = mpsc::unbounded_channel();
         let shutdown = CancellationToken::new();
         let token = shutdown.clone();
@@ -39,12 +39,11 @@ impl WebhookPush {
             .route("/", post(hook))
             .route("/webhook", post(hook))
             .with_state((Arc::new(secret.into_bytes()), tx));
-        tokio::spawn(async move {
-            let server = axum::serve(listener, app).with_graceful_shutdown(token.cancelled_owned());
-            if let Err(e) = server.await {
-                tracing::warn!("webhook server stopped: {e}");
-            }
-        });
+        tokio::spawn(
+            axum::serve(listener, app)
+                .with_graceful_shutdown(token.cancelled_owned())
+                .into_future(),
+        );
         Ok(Self {
             local_addr,
             rx,
@@ -101,9 +100,7 @@ fn signature_valid(secret: &[u8], headers: &HeaderMap, body: &[u8]) -> bool {
     else {
         return false;
     };
-    let Ok(mut mac) = HmacSha256::new_from_slice(secret) else {
-        return false;
-    };
+    let mut mac = HmacSha256::new_from_slice(secret).expect("HMAC takes keys of any length");
     mac.update(body);
     mac.verify_slice(&received).is_ok()
 }

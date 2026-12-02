@@ -35,6 +35,8 @@ pub struct RawRun {
     pub run_started_at: Option<Timestamp>,
     #[serde(default)]
     pub updated_at: Option<Timestamp>,
+    #[serde(default)]
+    pub path: Option<String>,
 }
 
 impl RawRun {
@@ -196,6 +198,7 @@ mod tests {
             created_at: None,
             run_started_at: None,
             updated_at: None,
+            path: None,
         };
         let model = raw.into_model();
         assert_eq!(

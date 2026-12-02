@@ -2,8 +2,8 @@ use doneyet_core::ports::ProviderError;
 use reqwest::Response;
 use std::time::Duration;
 
-pub(crate) fn is_rate_limited(remaining: Option<&str>) -> bool {
-    remaining == Some("0")
+pub(crate) fn is_rate_limited(remaining: Option<&str>, retry_after: Option<&str>) -> bool {
+    remaining == Some("0") || retry_after.is_some()
 }
 
 pub(crate) fn retry_after_hint(
@@ -53,11 +53,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rate_limited_only_on_zero_remaining() {
-        assert!(is_rate_limited(Some("0")));
-        assert!(!is_rate_limited(Some("1")));
-        assert!(!is_rate_limited(None));
-        assert!(!is_rate_limited(Some("garbage")));
+    fn rate_limited_on_zero_remaining() {
+        assert!(is_rate_limited(Some("0"), None));
+        assert!(!is_rate_limited(Some("1"), None));
+        assert!(!is_rate_limited(None, None));
+        assert!(!is_rate_limited(Some("garbage"), None));
+    }
+
+    #[test]
+    fn retry_after_marks_a_secondary_rate_limit() {
+        assert!(is_rate_limited(Some("4999"), Some("60")));
+        assert!(is_rate_limited(None, Some("60")));
     }
 
     #[test]
