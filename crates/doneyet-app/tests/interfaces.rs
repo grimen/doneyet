@@ -43,6 +43,7 @@ fn commit_config() -> WatchConfig {
         active_interval: Duration::from_millis(100),
         idle_interval: Duration::from_millis(100),
         log_tail: None,
+        log_toggle: None,
         log_grep: None,
         job: None,
         timeout: None,
