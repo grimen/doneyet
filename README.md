@@ -2,7 +2,7 @@
 
 > Is it done yet? `doneyet` watches your CI/CD run and exits when it is.
 
-[![ci](https://github.com/grimen/doneyet/actions/workflows/ci.yml/badge.svg)](https://github.com/grimen/doneyet/actions/workflows/ci.yml)
+[![CI](https://github.com/grimen/doneyet/actions/workflows/ci.yml/badge.svg)](https://github.com/grimen/doneyet/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/grimen/doneyet)](https://github.com/grimen/doneyet/releases/latest)
 
 A realtime, colorful terminal watcher for CI/CD workflow runs — GitHub Actions
@@ -447,7 +447,7 @@ nix develop   # or: direnv allow — the whole toolchain, and installs the git h
 just check    # the gate (below); CI runs exactly this as `just ci`
 just fmt      # format Rust, TOML (taplo) and Nix (nixpkgs-fmt)
 just test     # nextest only, no coverage
-just msrv     # build on the oldest supported Rust (rust-version in Cargo.toml)
+just oldest-rust # build on the oldest supported Rust (rust-version in Cargo.toml)
 just ci-linux # the gate in a Linux container, as CI's non-root runner (needs docker)
 ```
 

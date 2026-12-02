@@ -1,4 +1,4 @@
-name: ci
+name: CI
 on:
   push:
     branches: [main]
@@ -18,7 +18,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: nix develop --command just ci
 
-  msrv:
+  oldest-rust:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -26,4 +26,4 @@ jobs:
         with:
           tool: just
       - uses: Swatinem/rust-cache@v2
-      - run: just msrv
+      - run: just oldest-rust

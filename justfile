@@ -2,7 +2,7 @@ default:
     @just --list
 
 coverage_floor := "100"
-msrv := `sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml`
+rust_version := `sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml`
 
 # format Rust, TOML and Nix files
 fmt:
@@ -60,11 +60,11 @@ commits:
     @just _tool cog cog check --from-latest-tag
 
 # build with the oldest supported Rust (rust-version in Cargo.toml)
-msrv:
-    rustup toolchain install {{msrv}} --profile minimal --no-self-update
-    cargo +{{msrv}} check --workspace --all-targets --locked
+oldest-rust:
+    rustup toolchain install {{rust_version}} --profile minimal --no-self-update
+    cargo +{{rust_version}} check --workspace --all-targets --locked
 
-# the gate: everything CI runs except msrv
+# the gate: everything CI runs except oldest-rust
 check: lint coverage doc deny typos shear commits
 
 ci: check

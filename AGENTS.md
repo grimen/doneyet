@@ -16,7 +16,7 @@ external services needed for tests (wiremock everywhere).
    `#[coverage(off)]`, ignore patterns or cfg tricks; restructure truly
    unreachable branches away instead) + rustdoc `-D warnings` + `cargo deny` +
    typos + cargo-shear + Conventional Commits since the last tag. CI runs the
-   same recipes (`just ci`, `just msrv`) and nothing else; put new CI steps in
+   same recipes (`just ci`, `just oldest-rust`) and nothing else; put new CI steps in
    the justfile, not in workflow YAML. The local machine is the referee;
    nothing is done until this is green.
 2. **TDD is mandatory.** Write the failing test first; derive expectations
