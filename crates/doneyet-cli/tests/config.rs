@@ -1,3 +1,5 @@
+#![allow(unsafe_code, reason = "nextest runs each test in its own process")]
+
 use assert_cmd::Command;
 use std::io::Write;
 use std::sync::Mutex;
@@ -22,6 +24,12 @@ fn write_config(path: &std::path::Path, contents: &str) {
 
 fn remove_config(path: &std::path::Path) {
     std::fs::remove_file(path).ok();
+}
+
+fn assert_default_keys(contents: &str) {
+    for key in ["interval", "theme", "notify", "api_base"] {
+        assert!(contents.contains(key), "missing key {key}: {contents}");
+    }
 }
 
 #[test]
@@ -170,8 +178,8 @@ fn config_path_prints_effective_default() {
 
 #[test]
 fn config_path_uses_doneyet_config_env() {
-    let custom = std::env::temp_dir().join(format!("doneyet-custom-{}.toml", std::process::id()));
-    std::fs::remove_file(&custom).ok();
+    let custom = config_path("custom");
+    remove_config(&custom);
     let output = Command::cargo_bin("doneyet")
         .expect("binary")
         .args(["config", "path"])
@@ -185,8 +193,8 @@ fn config_path_uses_doneyet_config_env() {
 
 #[test]
 fn config_init_writes_default_file() {
-    let path = std::env::temp_dir().join(format!("doneyet-init-new-{}.toml", std::process::id()));
-    std::fs::remove_file(&path).ok();
+    let path = config_path("init-new");
+    remove_config(&path);
     let output = Command::cargo_bin("doneyet")
         .expect("binary")
         .args(["config", "init"])
@@ -200,17 +208,14 @@ fn config_init_writes_default_file() {
         "{stdout}"
     );
     let contents = std::fs::read_to_string(&path).expect("config file written");
-    for key in ["interval", "theme", "notify", "api_base"] {
-        assert!(contents.contains(key), "missing key {key}: {contents}");
-    }
-    std::fs::remove_file(&path).ok();
+    assert_default_keys(&contents);
+    remove_config(&path);
 }
 
 #[test]
 fn config_init_refuses_existing_without_force() {
-    let path =
-        std::env::temp_dir().join(format!("doneyet-init-refuse-{}.toml", std::process::id()));
-    std::fs::write(&path, "sentinel = true\n").expect("write sentinel config");
+    let path = config_path("init-refuse");
+    write_config(&path, "sentinel = true\n");
     let output = Command::cargo_bin("doneyet")
         .expect("binary")
         .args(["config", "init"])
@@ -229,13 +234,13 @@ fn config_init_refuses_existing_without_force() {
         contents, "sentinel = true\n",
         "existing config must be untouched"
     );
-    std::fs::remove_file(&path).ok();
+    remove_config(&path);
 }
 
 #[test]
 fn config_init_force_overwrites() {
-    let path = std::env::temp_dir().join(format!("doneyet-init-force-{}.toml", std::process::id()));
-    std::fs::write(&path, "sentinel = true\n").expect("write sentinel config");
+    let path = config_path("init-force");
+    write_config(&path, "sentinel = true\n");
     let output = Command::cargo_bin("doneyet")
         .expect("binary")
         .args(["config", "init", "--force"])
@@ -244,9 +249,65 @@ fn config_init_force_overwrites() {
         .expect("run binary");
     assert!(output.status.success(), "{output:?}");
     let contents = std::fs::read_to_string(&path).expect("config file written");
-    for key in ["interval", "theme", "notify", "api_base"] {
-        assert!(contents.contains(key), "missing key {key}: {contents}");
-    }
+    assert_default_keys(&contents);
     assert!(!contents.contains("sentinel"), "{contents}");
-    std::fs::remove_file(&path).ok();
+    remove_config(&path);
+}
+
+#[test]
+fn load_unreadable_config_errors() {
+    let _guard = ENV_LOCK.lock().expect("env lock");
+    let path = config_path("dir");
+    std::fs::create_dir_all(&path).expect("create dir");
+    unsafe {
+        std::env::set_var("DONEYET_CONFIG", &path);
+    }
+    let error = doneyet_cli::config::Config::load().expect_err("a directory is not a config");
+    assert!(error.to_string().contains("cannot read"), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains(&path.to_string_lossy().to_string()),
+        "{error}"
+    );
+    unsafe {
+        std::env::remove_var("DONEYET_CONFIG");
+    }
+    std::fs::remove_dir(&path).ok();
+}
+
+#[test]
+fn config_init_fails_when_the_parent_is_a_file() {
+    let blocker = config_path("init-blocker");
+    write_config(&blocker, "");
+    let path = blocker.join("config.toml");
+    let output = Command::cargo_bin("doneyet")
+        .expect("binary")
+        .args(["config", "init"])
+        .env("DONEYET_CONFIG", &path)
+        .output()
+        .expect("run binary");
+    assert_eq!(output.status.code(), Some(4), "{output:?}");
+    assert_eq!(
+        std::fs::read_to_string(&blocker).expect("blocker still a file"),
+        "",
+        "nothing may be written over the blocking file"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(&blocker.display().to_string()),
+        "the error names the directory it couldn't create: {stderr}"
+    );
+    remove_config(&blocker);
+}
+
+#[test]
+fn config_init_force_cannot_write_over_the_root_directory() {
+    let output = Command::cargo_bin("doneyet")
+        .expect("binary")
+        .args(["config", "init", "--force"])
+        .env("DONEYET_CONFIG", "/")
+        .output()
+        .expect("run binary");
+    assert_eq!(output.status.code(), Some(4), "{output:?}");
 }

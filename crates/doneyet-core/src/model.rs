@@ -226,6 +226,9 @@ pub struct Annotation {
 pub struct JobLog {
     pub job_id: u64,
     pub lines: Vec<String>,
+    /// The log can't be read yet (see `LogSource::logs_while_running`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -239,6 +242,8 @@ pub struct World {
     pub stats: Option<crate::stats::WorkflowStats>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub job_logs: Vec<JobLog>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graph: Option<crate::graph::JobGraph>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

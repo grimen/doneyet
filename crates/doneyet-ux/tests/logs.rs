@@ -10,6 +10,7 @@ fn frame_appends_job_log_tail_within_width() {
     world.job_logs = vec![JobLog {
         job_id: 3,
         lines: vec!["rolling out".to_string(), "x".repeat(80)],
+        pending: false,
     }];
     let text = TermRenderer::frame_text(&world, false, 40, now());
     assert!(text.contains("rolling out"), "{text}");

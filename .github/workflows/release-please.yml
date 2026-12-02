@@ -1,0 +1,29 @@
+name: Release Please
+on:
+  push:
+    branches: [main]
+
+permissions:
+  actions: write
+  contents: write
+  pull-requests: write
+
+jobs:
+  release-please:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: googleapis/release-please-action@v4
+        id: release
+        with:
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+      - if: ${{ steps.release.outputs.release_created }}
+        uses: actions/checkout@v7
+      - if: ${{ steps.release.outputs.release_created }}
+        uses: taiki-e/install-action@v2
+        with:
+          tool: just
+      - if: ${{ steps.release.outputs.release_created }}
+        run: just release-build ${{ steps.release.outputs.tag_name }}
+        env:
+          GH_TOKEN: ${{ github.token }}

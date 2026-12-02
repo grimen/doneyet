@@ -89,3 +89,24 @@ fn runs_table_color_mode_emits_ansi() {
     let table = doneyet_ux::runs_table(&page, true, 80, ts("2026-09-21T10:05:00Z"));
     assert!(table.contains("\x1b["), "{table}");
 }
+
+#[test]
+fn board_frame_without_runs_is_only_the_header() {
+    let page = RunsPage {
+        total_count: 0,
+        runs: Vec::new(),
+    };
+    let frame = doneyet_ux::board_frame(&page, false, 80, ts("2026-09-21T10:05:00Z"));
+    assert_eq!(frame, "0 running · 0 shown");
+}
+
+#[test]
+fn runs_table_drops_titles_when_the_terminal_is_too_narrow() {
+    let page = RunsPage {
+        total_count: 1,
+        runs: vec![run(7, 7, Phase::InProgress, "main", "Add retry logic")],
+    };
+    let table = doneyet_ux::runs_table(&page, false, 40, ts("2026-09-21T10:05:00Z"));
+    assert!(table.contains("#7") && table.contains("main"), "{table}");
+    assert!(!table.contains("Add") && !table.contains('…'), "{table}");
+}

@@ -182,6 +182,7 @@ fn world_parses_legacy_recordings_without_annotations() {
             start_line: Some(42),
             message: "unused variable".to_string(),
         }],
+        graph: None,
     };
     let mut value = serde_json::to_value(&world).unwrap();
     value.as_object_mut().unwrap().remove("annotations");

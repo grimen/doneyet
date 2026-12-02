@@ -78,7 +78,7 @@ fn second_frame_moves_cursor_up_and_clears_lines() {
 }
 
 #[test]
-fn shrinked_frame_clears_stale_lines() {
+fn shrunk_frame_clears_stale_lines() {
     let buf = SharedBuf::new();
     let now = now();
     let mut renderer = TermRenderer::new(Box::new(buf.clone()), false, 60, Box::new(move || now));
@@ -124,7 +124,15 @@ fn finish_appends_outcome_summary() {
     renderer.finish(&outcome).expect("finish");
     let out = buf.take_string();
     let last = out.trim_end();
-    assert!(last.ends_with("#2841 failure"), "got {last:?}");
+    let last = last.rsplit('\n').next().unwrap_or_default();
+    assert!(
+        last.starts_with("✖ failure  "),
+        "the status line becomes the outcome: {last:?}"
+    );
+    assert!(
+        !out.trim_end().ends_with("\n✖ failure"),
+        "no separate summary line: {out:?}"
+    );
 }
 
 #[test]
@@ -132,4 +140,15 @@ fn frame_text_is_deterministic() {
     let a = TermRenderer::frame_text(&active_world(), true, 60, ts("2026-09-21T10:04:00Z"));
     let b = TermRenderer::frame_text(&active_world(), true, 60, ts("2026-09-21T10:04:00Z"));
     assert_eq!(a, b);
+}
+
+#[test]
+fn golden_builtin_themes() {
+    for name in doneyet_ux::theme::BUILTIN_THEMES {
+        let theme = doneyet_ux::theme::theme_by_name(name).expect("builtin");
+        let active = TermRenderer::frame_text_with(&active_world(), &theme, true, 60, now());
+        golden(&format!("theme_{name}_active"), &active);
+        let failed = TermRenderer::frame_text_with(&failed_world(), &theme, true, 60, now());
+        golden(&format!("theme_{name}_failed"), &failed);
+    }
 }

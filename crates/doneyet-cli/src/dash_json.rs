@@ -1,10 +1,8 @@
 use std::io::Write;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use doneyet_app::BoardSink;
 use doneyet_core::model::RunsPage;
 use doneyet_core::ports::RenderError;
-use serde::Serialize;
 
 pub struct DashJsonSink<W: Write + Send> {
     out: W,
@@ -18,27 +16,9 @@ impl<W: Write + Send> DashJsonSink<W> {
 
 impl<W: Write + Send> BoardSink for DashJsonSink<W> {
     fn render_page(&mut self, page: &RunsPage) -> Result<(), RenderError> {
-        let record = PageRecord {
-            kind: "page",
-            ts: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|elapsed| elapsed.as_secs())
-                .unwrap_or(0),
-            page,
-        };
-        let line = serde_json::to_string(&record).map_err(|e| RenderError(e.to_string()))?;
-        self.out
-            .write_all(line.as_bytes())
-            .and_then(|_| self.out.write_all(b"\n"))
-            .map_err(|e| RenderError(e.to_string()))
+        doneyet_ux::record::write_page_line(&mut self.out, page)
+            .map_err(|error| RenderError(error.to_string()))
     }
-}
-
-#[derive(Serialize)]
-struct PageRecord<'a> {
-    kind: &'a str,
-    ts: u64,
-    page: &'a RunsPage,
 }
 
 #[cfg(test)]
@@ -76,31 +56,28 @@ mod tests {
         assert!(output.ends_with('\n'), "{output}");
         assert_eq!(output.lines().count(), 1, "{output}");
         let value: serde_json::Value = serde_json::from_str(output.trim_end()).expect("parses");
+        assert_eq!(value["v"], 1, "{value}");
         assert_eq!(value["kind"], "page", "{value}");
-        assert!(value["ts"].is_u64(), "{value}");
+        assert!(
+            value["ts"]
+                .as_u64()
+                .is_some_and(|ts| ts > 1_000_000_000_000),
+            "ts must be epoch millis like watch records: {value}"
+        );
         assert_eq!(value["page"]["total_count"], 1, "{value}");
         assert_eq!(value["page"]["runs"][0]["id"], 2841, "{value}");
         assert_eq!(value["page"]["runs"][0]["phase"], "InProgress", "{value}");
     }
 
-    struct FailingWriter;
-
-    impl Write for FailingWriter {
-        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
-            Err(std::io::Error::other("broken"))
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
     #[test]
     fn write_failure_maps_to_render_error() {
-        let mut sink = DashJsonSink::new(FailingWriter);
+        let mut sink = DashJsonSink::new(std::io::Cursor::new([0u8; 0]));
         let error = sink
             .render_page(&sample_page())
             .expect_err("write must fail");
-        assert!(error.0.contains("broken"), "{error:?}");
+        assert!(
+            error.0.contains("failed to write whole buffer"),
+            "{error:?}"
+        );
     }
 }

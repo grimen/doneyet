@@ -64,6 +64,7 @@ pub fn world(phase: Phase, jobs: Vec<Job>) -> World {
         annotations: Vec::new(),
         stats: None,
         job_logs: Vec::new(),
+        graph: None,
     }
 }
 
@@ -92,7 +93,8 @@ pub enum Step0 {
     RateLimited(Duration),
 }
 
-type AnnotationScript = Mutex<HashMap<u64, VecDeque<Result<Vec<Annotation>, String>>>>;
+type AnnotationScript = Mutex<HashMap<u64, VecDeque<Result<Vec<Annotation>, ProviderError>>>>;
+type JobsScript = Mutex<HashMap<u64, VecDeque<Result<Vec<Job>, ProviderError>>>>;
 
 pub struct FakeProvider {
     state: Arc<FakeState>,
@@ -106,6 +108,13 @@ pub struct FakeState {
     log_script: Mutex<HashMap<u64, VecDeque<Result<LogChunk, String>>>>,
     log_calls: Mutex<Vec<(u64, u64)>>,
     annotation_script: AnnotationScript,
+    past_jobs: Mutex<HashMap<u64, Vec<Job>>>,
+    past_job_calls: Mutex<Vec<u64>>,
+    jobs_script: JobsScript,
+    history_down: std::sync::atomic::AtomicBool,
+    graph_script: Mutex<VecDeque<Result<Option<doneyet_core::graph::JobGraph>, ProviderError>>>,
+    graph_calls: Mutex<Vec<u64>>,
+    logs_when_done: std::sync::atomic::AtomicBool,
 }
 
 impl FakeProvider {
@@ -122,8 +131,26 @@ impl FakeProvider {
                 log_script: Mutex::new(HashMap::new()),
                 log_calls: Mutex::new(Vec::new()),
                 annotation_script: Mutex::new(HashMap::new()),
+                past_jobs: Mutex::new(HashMap::new()),
+                past_job_calls: Mutex::new(Vec::new()),
+                jobs_script: Mutex::new(HashMap::new()),
+                history_down: std::sync::atomic::AtomicBool::new(false),
+                graph_script: Mutex::new(VecDeque::new()),
+                graph_calls: Mutex::new(Vec::new()),
+                logs_when_done: std::sync::atomic::AtomicBool::new(false),
             }),
         }
+    }
+
+    pub fn script_graph(
+        &self,
+        reply: Result<Option<doneyet_core::graph::JobGraph>, ProviderError>,
+    ) {
+        self.state
+            .graph_script
+            .lock()
+            .expect("graph script poisoned")
+            .push_back(reply);
     }
 
     pub fn script_log(&self, job_id: u64, reply: Result<LogChunk, String>) {
@@ -137,11 +164,29 @@ impl FakeProvider {
     }
 
     pub fn script_annotations(&self, job_id: u64, reply: Result<Vec<Annotation>, String>) {
+        self.script_annotations_result(job_id, reply.map_err(ProviderError::Other));
+    }
+
+    pub fn script_annotations_result(
+        &self,
+        job_id: u64,
+        reply: Result<Vec<Annotation>, ProviderError>,
+    ) {
         self.state
             .annotation_script
             .lock()
             .expect("annotation script poisoned")
             .entry(job_id)
+            .or_default()
+            .push_back(reply);
+    }
+
+    pub fn script_jobs(&self, run_id: u64, reply: Result<Vec<Job>, ProviderError>) {
+        self.state
+            .jobs_script
+            .lock()
+            .expect("jobs script poisoned")
+            .entry(run_id)
             .or_default()
             .push_back(reply);
     }
@@ -153,6 +198,27 @@ impl FakeProvider {
             runs: history,
         };
         provider
+    }
+
+    pub fn with_logs_only_when_done(self) -> Self {
+        self.state
+            .logs_when_done
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self
+    }
+
+    pub fn without_history(self) -> Self {
+        self.state.history_down.store(true, Ordering::SeqCst);
+        self
+    }
+
+    pub fn with_past_jobs(self, run_id: u64, jobs: Vec<Job>) -> Self {
+        self.state
+            .past_jobs
+            .lock()
+            .expect("past jobs poisoned")
+            .insert(run_id, jobs);
+        self
     }
 
     pub fn handle(&self) -> Arc<FakeState> {
@@ -185,10 +251,29 @@ impl FakeState {
     }
 }
 
+impl FakeState {
+    pub fn graph_calls(&self) -> Vec<u64> {
+        self.graph_calls
+            .lock()
+            .expect("graph calls poisoned")
+            .clone()
+    }
+
+    pub fn past_job_calls(&self) -> Vec<u64> {
+        self.past_job_calls
+            .lock()
+            .expect("past job calls poisoned")
+            .clone()
+    }
+}
+
 #[async_trait::async_trait]
 impl RunSource for FakeProvider {
     async fn list_runs(&self, query: &RunsQuery) -> Result<RunsPage, ProviderError> {
         if query.limit >= 20 && query.head_sha.is_none() {
+            if self.state.history_down.load(Ordering::SeqCst) {
+                return Err(ProviderError::Transport("history unavailable".to_string()));
+            }
             return Ok(self.state.history.lock().expect("history poisoned").clone());
         }
         self.state
@@ -236,7 +321,32 @@ impl RunSource for FakeProvider {
         }
     }
 
-    async fn list_jobs(&self, _run_id: u64) -> Result<Vec<Job>, ProviderError> {
+    async fn list_jobs(&self, run_id: u64) -> Result<Vec<Job>, ProviderError> {
+        if let Some(reply) = self
+            .state
+            .jobs_script
+            .lock()
+            .expect("jobs script poisoned")
+            .get_mut(&run_id)
+            .and_then(|queue| queue.pop_front())
+        {
+            return reply;
+        }
+        if let Some(jobs) = self
+            .state
+            .past_jobs
+            .lock()
+            .expect("past jobs poisoned")
+            .get(&run_id)
+            .cloned()
+        {
+            self.state
+                .past_job_calls
+                .lock()
+                .expect("past job calls poisoned")
+                .push(run_id);
+            return Ok(jobs);
+        }
         match self.state.current() {
             Step0::World(world) => Ok(world.jobs),
             Step0::Transport(message) => Err(ProviderError::Transport(message.clone())),
@@ -245,6 +355,26 @@ impl RunSource for FakeProvider {
             }),
             _ => Ok(Vec::new()),
         }
+    }
+}
+
+#[async_trait::async_trait]
+impl doneyet_core::ports::GraphSource for FakeProvider {
+    async fn job_graph(
+        &self,
+        run: &WorkflowRun,
+    ) -> Result<Option<doneyet_core::graph::JobGraph>, ProviderError> {
+        self.state
+            .graph_calls
+            .lock()
+            .expect("graph calls poisoned")
+            .push(run.id);
+        self.state
+            .graph_script
+            .lock()
+            .expect("graph script poisoned")
+            .pop_front()
+            .unwrap_or(Ok(None))
     }
 }
 
@@ -266,8 +396,7 @@ impl AnnotationSource for FakeProvider {
             .get_mut(&job_id)
             .and_then(|queue| queue.pop_front());
         match reply {
-            Some(Ok(annotations)) => Ok(annotations),
-            Some(Err(message)) => Err(ProviderError::Other(message)),
+            Some(reply) => reply,
             None => Ok(Vec::new()),
         }
     }
@@ -275,6 +404,13 @@ impl AnnotationSource for FakeProvider {
 
 #[async_trait::async_trait]
 impl LogSource for FakeProvider {
+    fn logs_while_running(&self) -> bool {
+        !self
+            .state
+            .logs_when_done
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     async fn job_logs(&self, _job_id: u64) -> Result<Vec<u8>, ProviderError> {
         Ok(Vec::new())
     }

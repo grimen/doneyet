@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use doneyet_core::diff::diff_worlds;
+use doneyet_core::graph::JobGraph;
 use std::collections::HashMap;
 
 use doneyet_core::logtail::{LogCursor, append_log, append_log_matching, display_lines};
@@ -9,8 +10,8 @@ use doneyet_core::model::{
     World,
 };
 use doneyet_core::ports::{
-    AnnotationSource, LogSource, ProviderError, PushSource, RefreshHint, RenderError, Renderer,
-    RunSource,
+    AnnotationSource, GraphSource, LogSource, ProviderError, PushSource, RefreshHint, RenderError,
+    Renderer, RunSource,
 };
 use doneyet_core::stats::WorkflowStats;
 use tokio_util::sync::CancellationToken;
@@ -45,6 +46,7 @@ pub struct WatchConfig {
     pub active_interval: Duration,
     pub idle_interval: Duration,
     pub log_tail: Option<usize>,
+    pub log_toggle: Option<LogToggle>,
     pub log_grep: Option<String>,
     pub job: Option<String>,
     pub timeout: Option<Duration>,
@@ -56,10 +58,49 @@ impl Default for WatchConfig {
             active_interval: Duration::from_secs(3),
             idle_interval: Duration::from_secs(20),
             log_tail: None,
+            log_toggle: None,
             log_grep: None,
             job: None,
             timeout: None,
         }
+    }
+}
+
+pub const DEFAULT_LOG_TAIL: usize = 1;
+
+pub const EXPANDED_LOG_TAIL: usize = 10;
+
+#[derive(Debug, Clone, Default)]
+pub struct LogToggle {
+    on: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    expanded: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl LogToggle {
+    pub fn new(on: bool) -> Self {
+        Self {
+            on: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(on)),
+            expanded: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    pub fn is_on(&self) -> bool {
+        self.on.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub fn flip(&self) -> bool {
+        !self.on.fetch_xor(true, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub fn is_expanded(&self) -> bool {
+        self.expanded.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub fn expand(&self) -> bool {
+        self.on.store(true, std::sync::atomic::Ordering::SeqCst);
+        !self
+            .expanded
+            .fetch_xor(true, std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -155,8 +196,23 @@ async fn push_or_tick(
     }
 }
 
+async fn back_off(shutdown: &CancellationToken, until: tokio::time::Instant) -> bool {
+    tokio::select! {
+        _ = tokio::time::sleep_until(until) => false,
+        _ = shutdown.cancelled() => true,
+    }
+}
+
 fn rate_limit_backoff(retry_after: Duration, floor: Duration) -> Duration {
     retry_after.max(floor).min(Duration::from_secs(60))
+}
+
+fn wake_at(interval: Duration, deadline: Option<tokio::time::Instant>) -> tokio::time::Instant {
+    let at = tokio::time::Instant::now() + interval;
+    match deadline {
+        Some(deadline) => at.min(deadline),
+        None => at,
+    }
 }
 
 pub fn aggregate_conclusion(runs: &[WorkflowRun]) -> Conclusion {
@@ -227,9 +283,7 @@ impl CommitWatchEngine {
                 Err(ProviderError::RateLimited { retry_after }) => {
                     tracing::warn!("rate limited; backing off {:?}", retry_after);
                     let backoff = rate_limit_backoff(retry_after, self.config.active_interval);
-                    if push_or_tick(&mut self.push, &mut self.push_dead, &self.shutdown, backoff)
-                        .await
-                    {
+                    if back_off(&self.shutdown, tokio::time::Instant::now() + backoff).await {
                         return Ok(WatchOutcome::Interrupted);
                     }
                     continue;
@@ -317,9 +371,7 @@ impl DashEngine {
                 Err(ProviderError::RateLimited { retry_after }) => {
                     tracing::warn!("rate limited; backing off {:?}", retry_after);
                     let backoff = rate_limit_backoff(retry_after, self.config.interval);
-                    if push_or_tick(&mut self.push, &mut self.push_dead, &self.shutdown, backoff)
-                        .await
-                    {
+                    if back_off(&self.shutdown, tokio::time::Instant::now() + backoff).await {
                         return Ok(DashOutcome::Interrupted);
                     }
                     continue;
@@ -356,9 +408,9 @@ impl DashEngine {
     }
 }
 
-pub trait WatchSource: RunSource + LogSource + AnnotationSource {}
+pub trait WatchSource: RunSource + LogSource + AnnotationSource + GraphSource {}
 
-impl<T> WatchSource for T where T: RunSource + LogSource + AnnotationSource {}
+impl<T> WatchSource for T where T: RunSource + LogSource + AnnotationSource + GraphSource {}
 
 #[derive(Debug)]
 enum PhaseStep<T> {
@@ -402,6 +454,7 @@ impl WatchEngine {
     pub async fn watch(&mut self, target: WatchTarget) -> Result<WatchOutcome, EngineError> {
         let deadline = self.config.timeout.map(|t| tokio::time::Instant::now() + t);
         let mut previous: Option<World> = None;
+        let mut graph: Option<(u64, Option<JobGraph>)> = None;
         loop {
             if self.shutdown.is_cancelled() {
                 return Ok(WatchOutcome::Interrupted);
@@ -426,10 +479,12 @@ impl WatchEngine {
                 None => self.fetch_stats(&target, &run).await,
             };
             let annotations = match self.collect_annotations(&jobs, deadline).await {
-                PhaseStep::Ready(annotations) => annotations,
-                PhaseStep::BackedOff => continue,
-                PhaseStep::Stopped(outcome) => return Ok(outcome),
+                Ok(annotations) => annotations,
+                Err(outcome) => return Ok(outcome),
             };
+            if graph.as_ref().is_none_or(|(id, _)| *id != run.id) {
+                graph = self.fetch_graph(&run).await.map(|found| (run.id, found));
+            }
             let world = World {
                 repo: self.repo.clone(),
                 run,
@@ -437,6 +492,7 @@ impl WatchEngine {
                 annotations,
                 stats,
                 job_logs,
+                graph: graph.as_ref().and_then(|(_, found)| found.clone()),
             };
             let events = diff_worlds(previous.as_ref(), &world);
             let conclusion = match &world.run.phase {
@@ -479,7 +535,7 @@ impl WatchEngine {
             Err(ProviderError::RateLimited { retry_after }) => {
                 tracing::warn!("rate limited; backing off {:?}", retry_after);
                 let backoff = rate_limit_backoff(retry_after, self.config.active_interval);
-                if let Some(outcome) = self.wait_tick(backoff, deadline).await {
+                if let Some(outcome) = self.wait_backoff(backoff, deadline).await {
                     return Ok(PhaseStep::Stopped(outcome));
                 }
                 Ok(PhaseStep::BackedOff)
@@ -505,7 +561,7 @@ impl WatchEngine {
             Err(ProviderError::RateLimited { retry_after }) => {
                 tracing::warn!("rate limited; backing off {:?}", retry_after);
                 let backoff = rate_limit_backoff(retry_after, self.config.active_interval);
-                if let Some(outcome) = self.wait_tick(backoff, deadline).await {
+                if let Some(outcome) = self.wait_backoff(backoff, deadline).await {
                     return Ok(PhaseStep::Stopped(outcome));
                 }
                 Ok(PhaseStep::BackedOff)
@@ -525,7 +581,7 @@ impl WatchEngine {
         &mut self,
         jobs: &[Job],
         deadline: Option<tokio::time::Instant>,
-    ) -> PhaseStep<Vec<Annotation>> {
+    ) -> Result<Vec<Annotation>, WatchOutcome> {
         let mut annotations = Vec::new();
         for job in jobs {
             if job.phase.is_failed() {
@@ -534,15 +590,29 @@ impl WatchEngine {
                     Err(ProviderError::RateLimited { retry_after }) => {
                         tracing::warn!("annotations rate limited; backing off {:?}", retry_after);
                         let backoff = rate_limit_backoff(retry_after, self.config.active_interval);
-                        if let Some(outcome) = self.wait_tick(backoff, deadline).await {
-                            return PhaseStep::Stopped(outcome);
+                        if let Some(outcome) = self.wait_backoff(backoff, deadline).await {
+                            return Err(outcome);
                         }
                     }
                     Err(e) => tracing::warn!("annotations fetch failed: {e}"),
                 }
             }
         }
-        PhaseStep::Ready(annotations)
+        Ok(annotations)
+    }
+
+    async fn wait_backoff(
+        &self,
+        backoff: Duration,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Option<WatchOutcome> {
+        if back_off(&self.shutdown, wake_at(backoff, deadline)).await {
+            return Some(WatchOutcome::Interrupted);
+        }
+        if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+            return Some(WatchOutcome::TimedOut);
+        }
+        None
     }
 
     async fn wait_tick(
@@ -550,10 +620,7 @@ impl WatchEngine {
         interval: Duration,
         deadline: Option<tokio::time::Instant>,
     ) -> Option<WatchOutcome> {
-        let until = match deadline {
-            Some(deadline) => std::cmp::min(tokio::time::Instant::now() + interval, deadline),
-            None => tokio::time::Instant::now() + interval,
-        };
+        let until = wake_at(interval, deadline);
         tokio::select! {
             _ = tokio::time::sleep_until(until) => {}
             hint = self.push.wait(), if !self.push_dead => {
@@ -573,13 +640,42 @@ impl WatchEngine {
         None
     }
 
+    fn log_limit(&self) -> Option<usize> {
+        match &self.config.log_toggle {
+            Some(toggle) => toggle.is_on().then(|| {
+                let base = self.config.log_tail.unwrap_or(DEFAULT_LOG_TAIL);
+                if toggle.is_expanded() {
+                    base.max(EXPANDED_LOG_TAIL)
+                } else {
+                    base
+                }
+            }),
+            None => self.config.log_tail,
+        }
+    }
+
+    fn log_retention(&self, shown: usize) -> usize {
+        match &self.config.log_toggle {
+            Some(_) => shown.max(EXPANDED_LOG_TAIL),
+            None => shown,
+        }
+    }
+
     async fn tail_logs(&mut self, jobs: &[Job]) -> Vec<JobLog> {
-        let Some(limit) = self.config.log_tail else {
+        let Some(limit) = self.log_limit() else {
             return Vec::new();
         };
         let mut out = Vec::new();
         for job in jobs {
             if !matches!(job.phase, Phase::InProgress) && !job.phase.is_failed() {
+                continue;
+            }
+            if matches!(job.phase, Phase::InProgress) && !self.provider.logs_while_running() {
+                out.push(JobLog {
+                    job_id: job.id,
+                    lines: Vec::new(),
+                    pending: true,
+                });
                 continue;
             }
             let offset = self
@@ -610,16 +706,18 @@ impl WatchEngine {
                     continue;
                 }
             };
+            let keep = self.log_retention(limit);
             let cursor = self.cursors.entry(job.id).or_default();
             match &self.config.log_grep {
-                Some(grep) => append_log_matching(cursor, &chunk, limit, grep),
-                None => append_log(cursor, &chunk, limit),
+                Some(grep) => append_log_matching(cursor, &chunk, keep, grep),
+                None => append_log(cursor, &chunk, keep),
             }
             let lines = display_lines(cursor, limit);
             if !lines.is_empty() {
                 out.push(JobLog {
                     job_id: job.id,
                     lines,
+                    pending: false,
                 });
             }
         }
@@ -627,7 +725,7 @@ impl WatchEngine {
     }
 
     fn push_previous_tail(&self, job_id: u64, out: &mut Vec<JobLog>) {
-        let Some(limit) = self.config.log_tail else {
+        let Some(limit) = self.log_limit() else {
             return;
         };
         let Some(cursor) = self.cursors.get(&job_id) else {
@@ -635,7 +733,25 @@ impl WatchEngine {
         };
         let lines = display_lines(cursor, limit);
         if !lines.is_empty() {
-            out.push(JobLog { job_id, lines });
+            out.push(JobLog {
+                job_id,
+                lines,
+                pending: false,
+            });
+        }
+    }
+
+    async fn fetch_graph(&self, run: &WorkflowRun) -> Option<Option<JobGraph>> {
+        match self.provider.job_graph(run).await {
+            Ok(found) => Some(found),
+            Err(error @ (ProviderError::Transport(_) | ProviderError::RateLimited { .. })) => {
+                tracing::warn!("job graph unavailable for now ({error}); retrying next poll");
+                None
+            }
+            Err(error) => {
+                tracing::warn!("job graph unavailable ({error}); showing jobs without it");
+                Some(None)
+            }
         }
     }
 
@@ -663,8 +779,22 @@ impl WatchEngine {
             .into_iter()
             .filter(|past| past.name == run.name)
             .collect();
-        let stats = WorkflowStats::from_runs(&history);
-        if stats.samples() == 0 {
+        let mut stats = WorkflowStats::from_runs(&history);
+        if let Some(reference) = history
+            .iter()
+            .find(|past| past.id != run.id && past.phase.is_terminal())
+        {
+            match self.provider.list_jobs(reference.id).await {
+                Ok(jobs) => stats = stats.with_last_jobs(&jobs),
+                Err(error) => {
+                    tracing::warn!(
+                        "jobs of run {} unavailable ({error}); no job references",
+                        reference.id
+                    );
+                }
+            }
+        }
+        if stats.samples() == 0 && !stats.has_job_history() {
             None
         } else {
             Some(stats)

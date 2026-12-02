@@ -64,10 +64,14 @@ pub fn read_records(path: &Path) -> Result<Vec<ReplayEvent>, ReplayError> {
         path: path.display().to_string(),
         source,
     })?;
-    parse_records(&contents)
+    parse_at(&contents, &path.display().to_string())
 }
 
 pub fn parse_records(contents: &str) -> Result<Vec<ReplayEvent>, ReplayError> {
+    parse_at(contents, "<recording>")
+}
+
+fn parse_at(contents: &str, path: &str) -> Result<Vec<ReplayEvent>, ReplayError> {
     let mut events = Vec::new();
     for (index, line) in contents.lines().enumerate() {
         if line.trim().is_empty() {
@@ -75,14 +79,14 @@ pub fn parse_records(contents: &str) -> Result<Vec<ReplayEvent>, ReplayError> {
         }
         let line_no = index + 1;
         let value: Value = serde_json::from_str(line).map_err(|source| ReplayError::Malformed {
-            path: "<recording>".to_string(),
+            path: path.to_string(),
             line: line_no,
             source,
         })?;
         let version = value.get("v").and_then(Value::as_u64).unwrap_or_default() as u8;
         if version != RECORD_VERSION {
             return Err(ReplayError::Version {
-                path: "<recording>".to_string(),
+                path: path.to_string(),
                 line: line_no,
                 found: version,
                 expected: RECORD_VERSION,
@@ -92,7 +96,7 @@ pub fn parse_records(contents: &str) -> Result<Vec<ReplayEvent>, ReplayError> {
             Some("render") => {
                 let record: RenderRecord =
                     serde_json::from_value(value).map_err(|source| ReplayError::Malformed {
-                        path: "<recording>".to_string(),
+                        path: path.to_string(),
                         line: line_no,
                         source,
                     })?;
@@ -105,7 +109,7 @@ pub fn parse_records(contents: &str) -> Result<Vec<ReplayEvent>, ReplayError> {
             Some("finish") => {
                 let record: FinishRecord =
                     serde_json::from_value(value).map_err(|source| ReplayError::Malformed {
-                        path: "<recording>".to_string(),
+                        path: path.to_string(),
                         line: line_no,
                         source,
                     })?;
@@ -116,14 +120,14 @@ pub fn parse_records(contents: &str) -> Result<Vec<ReplayEvent>, ReplayError> {
             }
             Some(other) => {
                 return Err(ReplayError::Kind {
-                    path: "<recording>".to_string(),
+                    path: path.to_string(),
                     line: line_no,
                     found: other.to_string(),
                 });
             }
             None => {
                 return Err(ReplayError::Kind {
-                    path: "<recording>".to_string(),
+                    path: path.to_string(),
                     line: line_no,
                     found: "<missing>".to_string(),
                 });

@@ -29,12 +29,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn success_conclusion_picks_success_hook_only() {
-        let picked = selected(Some("s"), Some("f"), &Conclusion::Success);
-        assert_eq!(picked, Some("s"));
-    }
-
-    #[test]
     fn pass_like_conclusions_pick_success_hook() {
         for conclusion in [
             Conclusion::Success,
@@ -66,18 +60,6 @@ mod tests {
                 "{conclusion:?}"
             );
         }
-    }
-
-    #[test]
-    fn both_hooks_set_returns_exactly_the_matching_one() {
-        assert_eq!(
-            selected(Some("s"), Some("f"), &Conclusion::Success),
-            Some("s")
-        );
-        assert_eq!(
-            selected(Some("s"), Some("f"), &Conclusion::Failure),
-            Some("f")
-        );
     }
 
     #[test]

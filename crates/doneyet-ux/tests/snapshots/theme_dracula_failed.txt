@@ -1,0 +1,9 @@
+[1m[38;2;189;147;249macme/api[0m › ci.yml › build & test › #2841
+[2m├─ [0m[38;2;80;250;123m✔[0m build (linux-x64)     2m01s [38;2;80;250;123m████████████[0m
+[2m├─ [0m[1m[38;2;255;85;85m✖[0m test (macos-arm64)    1m02s [1m[38;2;255;85;85m██████░░░░░░[0m
+[2m│  ├─ [0m[1m[38;2;255;85;85m✖[0m Run cargo test
+[2m│  ├─ [0m[38;2;255;121;198m⚠[0m src/lib.rs:42 unused variable: `x`
+[2m│  └─ [0m[38;2;255;121;198m⚠[0m process exited with code 1
+[2m├─ [0m[38;2;98;114;164m↷[0m deploy (linux-x64)        —
+[2m└─ [0m[38;2;98;114;164m↷[0m notify (linux-x64)        —
+[1m[38;2;255;85;85m✖[0m [1m[38;2;255;85;85mfailure[0m  3m12s

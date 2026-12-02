@@ -10,3 +10,11 @@ publish.workspace = true
 [dependencies]
 doneyet-core = { workspace = true }
 wiremock = { workspace = true }
+
+[dev-dependencies]
+async-trait = { workspace = true }
+jiff = { workspace = true }
+tokio = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,6 +1,6 @@
 use common::active_world;
 use doneyet_core::model::{Conclusion, Phase};
-use doneyet_ux::format::{bar_string, fit, format_duration, phase_label};
+use doneyet_ux::format::{bar_string, conclusion_word, fit, format_duration, phase_label};
 use doneyet_ux::glyph::phase_glyph;
 use unicode_width::UnicodeWidthStr;
 
@@ -62,6 +62,25 @@ fn phase_labels_read_english() {
 }
 
 #[test]
+fn conclusion_words_are_the_github_conclusion_values() {
+    for word in [
+        "success",
+        "failure",
+        "cancelled",
+        "skipped",
+        "timed_out",
+        "startup_failure",
+        "action_required",
+        "neutral",
+        "stale",
+    ] {
+        let conclusion = Conclusion::parse(word);
+        assert!(!matches!(conclusion, Conclusion::Other(_)), "{word}");
+        assert_eq!(conclusion_word(&conclusion), word);
+    }
+}
+
+#[test]
 fn bar_string_fills_proportionally() {
     assert_eq!(bar_string(121, 121, 12), "████████████");
     assert_eq!(bar_string(62, 121, 12), "██████░░░░░░");
@@ -80,6 +99,8 @@ fn fit_truncates_with_ellipsis_and_respects_width() {
     let cjk = fit("日本語テキスト", 6);
     assert!(UnicodeWidthStr::width(cjk.as_str()) <= 6, "{cjk:?}");
     assert!(cjk.ends_with('…'), "{cjk:?}");
+    assert_eq!(fit("hello", 1), "…");
+    assert_eq!(fit("hello", 0), "", "not even an ellipsis fits");
 }
 
 #[test]
