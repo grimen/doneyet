@@ -1,5 +1,5 @@
 {
-  description = "doneyet — exits when it's done yet";
+  description = "doneyet — watch a CI/CD run, exit when it's done";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -24,8 +24,22 @@
             just
             gh
             typos
+            taplo
+            cargo-shear
+            nixpkgs-fmt
+            lefthook
+            cocogitto
+            gitleaks
+            cargo-llvm-cov
+          ] ++ lib.optionals stdenv.hostPlatform.isLinux [
+            procps
           ];
-          RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibsrc}";
+          LLVM_COV = "${pkgs.lib.getBin pkgs.rustc.llvmPackages.llvm}/bin/llvm-cov";
+          LLVM_PROFDATA = "${pkgs.lib.getBin pkgs.rustc.llvmPackages.llvm}/bin/llvm-profdata";
+          shellHook = ''
+            lefthook install >/dev/null 2>&1 || true
+          '';
+          RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
         };
 
         formatter = pkgs.nixpkgs-fmt;
